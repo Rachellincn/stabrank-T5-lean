@@ -1,0 +1,2376 @@
+import LeanWorkspace.Proofs.O2M3.Defs
+import LeanWorkspace.Proofs.O2M3.AnchorSpan
+
+open O2 Matrix
+open scoped BigOperators
+
+namespace O2M3
+
+set_option maxHeartbeats 0
+set_option maxRecDepth 8192
+
+private abbrev Word (n : ℕ) := Fin (2 ^ n)
+
+private def point {n : ℕ} (x : Word n) : Bits n := O2M2.point x.val
+
+private theorem point3_surj : Function.Surjective (point (n := 3)) := by
+  change ∀ b : Bits 3, ∃ x : Word 3, point x = b
+  decide +kernel
+
+private theorem point4_surj : Function.Surjective (point (n := 4)) := by
+  change ∀ b : Bits 4, ∃ x : Word 4, point x = b
+  decide +kernel
+
+private def digit (radix code position : ℕ) : ℕ := code / radix ^ position % radix
+
+private theorem packDigits {radix dim : ℕ} (hradix : 1 < radix)
+    (values : Fin dim → ℕ) (hvalues : ∀ j, values j < radix) :
+    ∃ code : Fin (radix ^ dim), ∀ j : Fin dim, digit radix code.val j.val = values j := by
+  have hbounds : ∀ v ∈ List.ofFn values, v < radix := by
+    intro v hv
+    obtain ⟨j, rfl⟩ := List.mem_ofFn.mp hv
+    exact hvalues j
+  refine ⟨⟨Nat.ofDigits radix (List.ofFn values), ?_⟩, ?_⟩
+  · simpa using Nat.ofDigits_lt_base_pow_length hradix hbounds
+  · intro j
+    have hj : j.val < (List.ofFn values).length := by simp
+    unfold digit
+    rw [Nat.ofDigits_div_pow_eq_ofDigits_drop _ (by omega) _ hbounds,
+      List.drop_eq_getElem_cons hj, Nat.ofDigits_mod_eq_head!]
+    simpa using Nat.mod_eq_of_lt (hvalues j)
+
+private theorem packBits {dim : ℕ} (bits : Bits dim) :
+    ∃ code : Word dim, point code = bits := by
+  obtain ⟨code, hcode⟩ := packDigits (by decide : 1 < 2)
+    (fun j => (bits j).val) (fun j => ZMod.val_lt _)
+  refine ⟨code, funext fun j => ?_⟩
+  change (if code.val.testBit j.val then 1 else 0) = bits j
+  have hd := hcode j
+  unfold digit at hd
+  rw [Nat.testBit_eq_decide_div_mod_eq, hd]
+  have hb : ∀ b : ZMod 2, b = 0 ∨ b = 1 := by decide
+  rcases hb (bits j) with h | h <;> simp [h, ZMod.val_one]
+
+private def crossIndex (row col : ℕ) : ℕ := col * (col - 1) / 2 + row
+
+private theorem crossIndexBounds : ∀ dim : Fin 5,
+    (∀ row col : Fin dim.val, row < col → crossIndex row.val col.val <
+      dim.val * (dim.val - 1) / 2) ∧
+    (∀ row col otherRow otherCol : Fin dim.val, row < col → otherRow < otherCol →
+      crossIndex row.val col.val = crossIndex otherRow.val otherCol.val →
+      row = otherRow ∧ col = otherCol) := by decide
+
+private theorem packQuad {dim : ℕ} (hdim : dim ≤ 4) (quad : Fin dim → Fin dim → ZMod 2) :
+    ∃ code : Word (dim * (dim - 1) / 2), ∀ row col : Fin dim, row < col →
+      (if code.val.testBit (crossIndex row.val col.val) then 1 else 0) = quad row col := by
+  obtain ⟨bound, unique⟩ := crossIndexBounds ⟨dim, by omega⟩
+  let slot (p : {p : Fin dim × Fin dim // p.1 < p.2}) :
+      Fin (dim * (dim - 1) / 2) :=
+    ⟨crossIndex p.val.1.val p.val.2.val, bound _ _ p.property⟩
+  have hinj : Function.Injective slot := by
+    intro p q heq
+    obtain ⟨hr, hc⟩ := unique _ _ _ _ p.property q.property (congrArg Fin.val heq)
+    exact Subtype.ext (Prod.ext hr hc)
+  let values := Function.extend slot (fun p => quad p.val.1 p.val.2) (fun _ => 0)
+  obtain ⟨code, hc⟩ := packBits values
+  refine ⟨code, fun row col hlt => ?_⟩
+  calc
+    _ = values (slot ⟨(row, col), hlt⟩) := congrFun hc _
+    _ = quad row col := hinj.extend_apply _ _ _
+
+private theorem pivots_mem_sublists {n dim : ℕ} (pivot : Fin dim → Fin n)
+    (hmono : StrictMono pivot) : List.ofFn pivot ∈ (List.finRange n).sublists := by
+  apply List.mem_sublists.mpr
+  apply List.sublist_iff_exists_fin_orderEmbedding_get_eq.mpr
+  let indexMap : Fin (List.ofFn pivot).length → Fin (List.finRange n).length :=
+    fun j => Fin.cast List.length_finRange.symm (pivot (Fin.cast List.length_ofFn j))
+  have hm : StrictMono indexMap := fun _ _ hj => hmono hj
+  refine ⟨OrderEmbedding.ofStrictMono indexMap hm, ?_⟩
+  intro j
+  simp [List.get_eq_getElem, indexMap, Fin.cast]
+
+private def quadDigits (code : ℕ) {d : ℕ} (j k : Fin d) : ZMod 2 :=
+  if code.testBit (crossIndex j.val k.val) then 1 else 0
+
+private def phaseDigits (code : ℕ) {d : ℕ} (j : Fin d) : ZMod 4 :=
+  digit 4 code j.val
+
+private def phaseValue (d : ℕ) : F := if d = 0 then 0 else (256 : F) ^ (d - 1)
+
+private def chartDigit {n : ℕ} (p : List (Fin n)) (base : Bits n)
+    (dirs : Fin p.length → Bits n) (linear cross : ℕ) (x : Bits n) : ℕ :=
+  let t : Bits p.length := fun j => x (p.get j)
+  if x = base + ∑ j, t j • dirs j then
+    (quadraticPhase (phaseDigits linear) (quadDigits cross) t).val + 1
+  else 0
+
+private def chartWord {n : ℕ} (p : List (Fin n)) (base : Bits n)
+    (dirs : Fin p.length → Bits n) (linear cross : ℕ) : ℕ :=
+  Nat.ofDigits 8 (List.ofFn fun x : Word n => chartDigit p base dirs linear cross (point x))
+
+private theorem chartWord_digit {n : ℕ} (p : List (Fin n)) (base : Bits n)
+    (dirs : Fin p.length → Bits n) (linear cross : ℕ) (x : Word n) :
+    digit 8 (chartWord p base dirs linear cross) x.val =
+      chartDigit p base dirs linear cross (point x) := by
+  let ds := List.ofFn fun y : Word n => chartDigit p base dirs linear cross (point y)
+  have hb : ∀ d ∈ ds, d < 8 := by
+    intro d hd
+    obtain ⟨y, rfl⟩ := List.mem_ofFn.mp hd
+    dsimp only [chartDigit]
+    split
+    · have := ZMod.val_lt (quadraticPhase (phaseDigits linear) (quadDigits cross)
+        (fun j => point y (p.get j)))
+      omega
+    · decide
+  have hx : x.val < ds.length := by simp [ds]
+  change Nat.ofDigits 8 ds / 8 ^ x.val % 8 = _
+  rw [Nat.ofDigits_div_pow_eq_ofDigits_drop _ (by decide) _ hb,
+    List.drop_eq_getElem_cons hx, Nat.ofDigits_mod_eq_head!]
+  change ds[x.val] % 8 = _
+  rw [Nat.mod_eq_of_lt (hb _ (List.getElem_mem hx))]
+  simp [ds]
+
+private def freeWords {n : ℕ} (p : List (Fin n)) : List (Word n) :=
+  (List.finRange (2 ^ n)).filter fun w => p.all fun j => !(w.val.testBit j.val)
+
+private theorem mem_freeWords {n : ℕ} {p : List (Fin n)} {w : Word n}
+    (hz : ∀ j ∈ p, point w j = 0) : w ∈ freeWords p := by
+  refine List.mem_filter.mpr ⟨List.mem_finRange w, List.all_eq_true.mpr fun j hj => ?_⟩
+  have h := hz j hj
+  unfold point O2M2.point at h
+  cases hw : w.val.testBit j.val
+  · rfl
+  · simp [hw] at h
+
+private def wordsProduct {α : Type} (xs : List α) : (d : ℕ) → List (Fin d → α)
+  | 0 => [Fin.elim0]
+  | d + 1 => xs.flatMap fun x => (wordsProduct xs d).map (Fin.cons x)
+
+private theorem mem_wordsProduct {α : Type} {xs : List α} {d : ℕ} (f : Fin d → α)
+    (hf : ∀ j, f j ∈ xs) : f ∈ wordsProduct xs d := by
+  induction d with
+  | zero => exact List.mem_singleton.mpr (Subsingleton.elim _ _)
+  | succ d ih =>
+    exact List.mem_flatMap.mpr ⟨f 0, hf 0,
+      List.mem_map.mpr ⟨f ∘ Fin.succ, ih _ (fun j => hf j.succ), Fin.cons_self_tail f⟩⟩
+
+private def chartWords {n : ℕ} (p : List (Fin n)) : List ℕ :=
+  (freeWords p).flatMap fun base =>
+    (wordsProduct (freeWords p) p.length).flatMap fun free =>
+      let dirs := fun j => Pi.single (p.get j) 1 + point (free j)
+      (List.range (4 ^ p.length)).flatMap fun linear =>
+        (List.range (2 ^ (p.length * (p.length - 1) / 2))).map fun cross =>
+          chartWord p (point base) dirs linear cross
+
+private theorem chart_mem {n : ℕ} (hn : n ≤ 4) {u : Ket F n}
+    (hu : u ∈ quadraticRays n) :
+    ∃ p ∈ (List.finRange n).sublists, ∃ code ∈ chartWords p,
+      ∀ x : Word n, u (point x) = phaseValue (digit 8 code x.val) ∧
+        digit 8 code x.val ≤ 4 := by
+  obtain ⟨d, pivot, base, dirs, phase, quad, hd, hm, hb, hv, rfl⟩ := hu
+  have hp : ∃ p : List (Fin n), ∃ h : p.length = d,
+      p ∈ (List.finRange n).sublists ∧ pivot = fun j => p.get (Fin.cast h.symm j) := by
+    refine ⟨List.ofFn pivot, List.length_ofFn, pivots_mem_sublists pivot hm, ?_⟩
+    funext j
+    simp [List.get_eq_getElem]
+  obtain ⟨p, h, hp, hpivot⟩ := hp
+  subst d
+  change pivot = p.get at hpivot
+  subst pivot
+  obtain ⟨b, rfl⟩ := packBits base
+  choose free hfree using fun j => packBits (dirs j - Pi.single (p.get j) 1)
+  have hdir (j : Fin p.length) : Pi.single (p.get j) 1 + point (free j) = dirs j := by
+    rw [hfree, add_sub_cancel]
+  have hfree_mem (j : Fin p.length) : free j ∈ freeWords p := by
+    apply mem_freeWords
+    intro k hk
+    obtain ⟨k, rfl⟩ := List.mem_iff_get.mp hk
+    have hinj : Function.Injective p.get := hm.injective
+    rw [hfree, Pi.sub_apply, hv, Pi.single_apply]
+    by_cases h : j = k
+    · subst k
+      simp
+    · simp only [hinj.eq_iff, ite_eq_right h, ite_eq_right (Ne.symm h), sub_self]
+  obtain ⟨linear, hl⟩ := packDigits (by decide : 1 < 4)
+    (fun j => (phase j).val) (fun j => ZMod.val_lt _)
+  obtain ⟨cross, hc⟩ := packQuad (hd.trans hn) quad
+  have hlinear : phaseDigits linear.val = phase := by
+    funext j
+    simp [phaseDigits, hl]
+  have hquad (t : Bits p.length) :
+      quadraticPhase phase (quadDigits cross.val) t = quadraticPhase phase quad t := by
+    unfold quadraticPhase
+    congr 2
+    apply congrArg (fun a : ℕ => (a : ZMod 4))
+    apply Finset.sum_congr rfl
+    intro j _
+    apply Finset.sum_congr rfl
+    intro k _
+    by_cases hjk : j < k
+    · simp [hjk, quadDigits, ← hc j k hjk]
+    · simp [hjk]
+  let code := chartWord p (point b) (fun j => Pi.single (p.get j) 1 + point (free j))
+    linear.val cross.val
+  refine ⟨p, hp, code, ?_, fun x => ?_⟩
+  · refine List.mem_flatMap.mpr ⟨b, mem_freeWords ?_, List.mem_flatMap.mpr
+      ⟨free, mem_wordsProduct free hfree_mem, List.mem_flatMap.mpr
+        ⟨linear.val, List.mem_range.mpr linear.isLt, List.mem_map.mpr
+          ⟨cross.val, List.mem_range.mpr cross.isLt, rfl⟩⟩⟩⟩
+    intro j hj
+    obtain ⟨j, rfl⟩ := List.mem_iff_get.mp hj
+    exact hb j
+  · dsimp only [code]
+    rw [chartWord_digit]
+    simp only [chartDigit, hdir, hlinear, hquad, quadraticKet]
+    split
+    · have ht := ZMod.val_lt (quadraticPhase phase quad (fun j => point x (p.get j)))
+      exact ⟨by simp [phaseValue], by omega⟩
+    · simp [phaseValue]
+
+
+/-- A projective atlas and the coordinate equations satisfied by its representatives. -/
+private def normalizeWord (code : ℕ) : ℕ :=
+  let digits := (List.range 8).map (digit 8 code)
+  let head := (digits.find? (· != 0)).getD 1
+  Nat.ofDigits 8 (digits.map fun d => if d = 0 then 0 else (d + 4 - head) % 4 + 1)
+
+private theorem root_mul_normalized : ∀ d h : Fin 8, d.val ≤ 4 → 1 ≤ h.val → h.val ≤ 4 →
+    phaseValue d.val =
+      phaseValue h.val * phaseValue (if d.val = 0 then 0 else (d.val + 4 - h.val) % 4 + 1) := by
+  decide +kernel
+
+private theorem normalizeWord_spec (code : ℕ)
+    (hb : ∀ y : Word 3, digit 8 code y.val ≤ 4) :
+    ∃ scale : F, scale ≠ 0 ∧ ∀ x : Word 3, phaseValue (digit 8 code x.val) = scale *
+      phaseValue (digit 8 (normalizeWord code) x.val) := by
+  let digits := (List.range 8).map (digit 8 code)
+  let head := (digits.find? (· != 0)).getD 1
+  have head_bounds : 1 ≤ head ∧ head ≤ 4 := by
+    unfold head
+    cases he : digits.find? (· != 0) with
+    | none => decide
+    | some h =>
+      have hn := List.find?_some he
+      have hm := List.mem_of_find?_eq_some he
+      obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hm
+      have hbound : digit 8 code y ≤ 4 := hb ⟨y, List.mem_range.mp hy⟩
+      simp only [bne_iff_ne] at hn
+      simp only [Option.getD_some]
+      omega
+  refine ⟨phaseValue head, ?_, fun x => ?_⟩
+  · simp only [phaseValue, ite_eq_right (by omega : head ≠ 0)]
+    exact pow_ne_zero _ (by decide)
+  · let f (d : ℕ) := if d = 0 then 0 else (d + 4 - head) % 4 + 1
+    let ds := digits.map f
+    have hx : x.val < ds.length := by simp [ds, digits]
+    have hds : ∀ d ∈ ds, d < 8 := by
+      intro d hd
+      obtain ⟨y, _, rfl⟩ := List.mem_map.mp hd
+      unfold f
+      split <;> omega
+    have hdigit : digit 8 (normalizeWord code) x.val = f (digit 8 code x.val) := by
+      change Nat.ofDigits 8 ds / 8 ^ x.val % 8 = _
+      rw [Nat.ofDigits_div_pow_eq_ofDigits_drop _ (by decide) _ hds,
+        List.drop_eq_getElem_cons hx, Nat.ofDigits_mod_eq_head!]
+      change ds[x.val] % 8 = _
+      rw [Nat.mod_eq_of_lt (hds _ (List.getElem_mem hx))]
+      simp [ds, digits]
+    rw [hdigit]
+    exact root_mul_normalized ⟨_, by have := hb x; omega⟩
+      ⟨head, by omega⟩ (hb x) head_bounds.1 head_bounds.2
+
+private structure Measurement_B2 where
+  shift : Word 4
+  mask : Word 4
+  phase : ZMod 4
+  first : Word 3
+  second : Word 3
+  packed : ℕ := 0
+  deriving DecidableEq
+
+private def firstBit (x : Word 4) : Fin 4 :=
+  ((List.finRange 4).find? fun j => x.val.testBit j.val).getD 0
+
+private def Measurement_B2.cut (c : Measurement_B2) : Cut 3 :=
+  let shift := point c.shift
+  let mask := point c.mask
+  let diagonal := c.shift.val = 0
+  let pivot := firstBit (if diagonal then c.mask else c.shift)
+  ⟨((shift, mask), c.phase), pivot,
+    if diagonal then mask ∘ pivot.succAbove else 0,
+    if diagonal then (1 + c.phase.val / 2 : ℕ) else 0⟩
+
+private abbrev cols4 := branchColumns (256 : F) (2 : Fin 9)
+
+private def columns (c : Measurement_B2) : Fin 2 → Ket F 3 :=
+  negativeBranch 256 c.cut ∘ cols4
+
+private def tableColumns4 : Fin 2 → Word 4 → F :=
+  ![![257, 0, 0, 512, 0, 512, 255, 0, 0, 512, 255, 0, 255, 0, 0, 65535],
+    ![0, 2, 257, 0, 257, 0, 0, 512, 257, 0, 0, 512, 0, 512, 255, 0]]
+
+private theorem columns4_at : ∀ b x, cols4 b (point x) = tableColumns4 b x := by
+  decide +kernel
+
+private def sliceWord (c : Measurement_B2) (x : Word 3) : Word 4 :=
+  let p := c.cut.pivot
+  let y := x.val % 2 ^ p.val + x.val / 2 ^ p.val * 2 ^ (p.val + 1)
+  let bit := if c.shift.val = 0 then
+    (1 + c.phase.val / 2 + (dotProduct (point c.mask) (O2M2.point y)).val) % 2 else 0
+  ⟨(y + bit * 2 ^ p.val) % 16, Nat.mod_lt _ (by decide)⟩
+
+private def moved (x s : Word 4) : Word 4 :=
+  ⟨(x.val ^^^ s.val) % 16, Nat.mod_lt _ (by decide)⟩
+
+private theorem moved_point : ∀ x s : Word 4, point (moved x s) = point x + point s := by
+  decide +kernel
+
+private theorem sliceWord_spec : ∀ (s m : Word 4) (a : ZMod 4) (x : Word 3),
+    let c : Measurement_B2 := ⟨s, m, a, 0, 0, 0⟩
+    point (sliceWord c x) =
+      c.cut.pivot.insertNth (c.cut.offset + dotProduct c.cut.tail (point x)) (point x) := by
+  decide +kernel
+
+private def multiplier (c : Measurement_B2) (x : Word 4) : F :=
+  (256 : F) ^ c.phase.val * (-1 : F) ^ (dotProduct (point c.mask) (point x)).val
+
+private def computedColumn (c : Measurement_B2) (b : Fin 2) (x : Word 3) : F :=
+  let y := sliceWord c x
+  tableColumns4 b y - multiplier c y * tableColumns4 b (moved y c.shift)
+
+private theorem computedColumn_spec (c : Measurement_B2) (b : Fin 2) (x : Word 3) :
+    columns c b (point x) = computedColumn c b x := by
+  rcases c with ⟨s, m, a, i, j, data⟩
+  have hs := sliceWord_spec s m a x
+  change point (sliceWord ⟨s, m, a, i, j, data⟩ x) = _ at hs
+  simp only [columns, Function.comp_apply, negativeBranch, LinearMap.comp_apply,
+    LinearMap.pi_apply, LinearMap.proj_apply, LinearMap.sub_apply, LinearMap.id_apply,
+    Pi.sub_apply, O2M2.pauliLinear, LinearMap.smul_apply, smul_eq_mul]
+  have hslice : point (sliceWord ⟨s, m, a, i, j, data⟩ x) =
+      (⟨s, m, a, i, j, data⟩ : Measurement_B2).cut.pivot.insertNth
+      ((⟨s, m, a, i, j, data⟩ : Measurement_B2).cut.offset +
+        dotProduct (⟨s, m, a, i, j, data⟩ : Measurement_B2).cut.tail (point x)) (point x) := hs
+  rw [← hslice]
+  change cols4 b (point (sliceWord ⟨s, m, a, i, j, data⟩ x)) - _ * cols4 b (_ + point s) = _
+  rw [← moved_point, columns4_at, columns4_at]
+  rfl
+
+private def smallColumn (c : Measurement_B2) (b : Fin 2) (x : Word 3) : F :=
+  digit 65537 c.packed (8 * b.val + x.val)
+
+private def columnsAgree (c : Measurement_B2) : Bool :=
+  (List.finRange 2).all fun b =>
+    (List.finRange 8).all fun x => computedColumn c b x == smallColumn c b x
+
+private theorem smallColumn_spec (c : Measurement_B2) (h : columnsAgree c = true)
+    (b : Fin 2) (x : Word 3) :
+    columns c b (point x) = smallColumn c b x := by
+  rw [computedColumn_spec]
+  exact beq_iff_eq.mp
+    (List.all_eq_true.mp (List.all_eq_true.mp h b (List.mem_finRange b)) x (List.mem_finRange x))
+
+private def rows (c : Measurement_B2) (b : Fin 2) : Bits 3 :=
+  point (![c.first, c.second] b)
+
+private def delta (c : Measurement_B2) : F :=
+  smallColumn c 0 c.first * smallColumn c 1 c.second -
+    smallColumn c 0 c.second * smallColumn c 1 c.first
+
+private def quotient (c : Measurement_B2) : Ket F 3 →ₗ[F] Ket F 3 :=
+  O2M2.quotientPair (columns c) (rows c)
+
+private def quotientCoord (c : Measurement_B2) (x : Word 3) : F × F :=
+  (smallColumn c 1 c.second * smallColumn c 0 x -
+      smallColumn c 0 c.second * smallColumn c 1 x,
+   smallColumn c 0 c.first * smallColumn c 1 x -
+      smallColumn c 1 c.first * smallColumn c 0 x)
+
+private theorem quotient_apply (c : Measurement_B2) (h : columnsAgree c = true) (u : Ket F 3) (x : Word 3) :
+    quotient c u (point x) = delta c * u (point x) -
+      u (point c.first) * (quotientCoord c x).1 -
+      u (point c.second) * (quotientCoord c x).2 := by
+  simp only [quotient, O2M2.quotientPair, rows, Matrix.cons_val_zero, Matrix.cons_val_one,
+    LinearMap.sub_apply, LinearMap.smul_apply, LinearMap.id_apply, LinearMap.smulRight_apply,
+    LinearMap.proj_apply, Pi.sub_apply, Pi.smul_apply, smul_eq_mul, smallColumn_spec c h,
+    delta, quotientCoord]
+
+private def rayCoord (code : ℕ) (x : Word 3) : F := phaseValue (digit 8 code x.val)
+
+private abbrev FormIndex := Fin 320
+
+private def formFirst (f : FormIndex) : Word 3 := ⟨f.val / 40, by omega⟩
+private def formSecond (f : FormIndex) : Word 3 := ⟨f.val / 5 % 8, Nat.mod_lt _ (by decide)⟩
+private def formRoot (f : FormIndex) : F := phaseValue (f.val % 5)
+
+private def linearForm (f : FormIndex) : Ket F 3 →ₗ[F] F :=
+  LinearMap.proj (point (formFirst f)) - formRoot f • LinearMap.proj (point (formSecond f))
+
+private abbrev RayRow := ℕ × ℕ
+
+private def formsAgree (r : RayRow) : Bool :=
+  (List.finRange 320).all fun f =>
+    !r.2.testBit f.val ||
+      rayCoord r.1 (formFirst f) == formRoot f * rayCoord r.1 (formSecond f)
+
+private def rejects (c : Measurement_B2) (f : FormIndex) : Bool :=
+  (List.finRange 2).any fun b =>
+    smallColumn c b (formFirst f) != formRoot f * smallColumn c b (formSecond f)
+
+private def obstructionBits (c : Measurement_B2) : ℕ :=
+  (List.finRange 320).foldl (fun bits f =>
+    if rejects c f then bits ||| (1 <<< f.val) else bits) 0
+
+private def key (vector : List F) : ℕ :=
+  let leading := (vector.find? (· != 0)).getD 0
+  let inv := leading⁻¹
+  Nat.ofDigits 65537 (vector.map fun v => (inv * v).val)
+
+private def keyedRows (c : Measurement_B2) (rays : List RayRow) : List (ℕ × ℕ) :=
+  let minors := (List.finRange 8).map (quotientCoord c)
+  let determinant := delta c
+  rays.map fun r =>
+    let a := rayCoord r.1 c.first
+    let b := rayCoord r.1 c.second
+    let vector := ((List.finRange 8).zip minors).map fun (x, m) =>
+      determinant * rayCoord r.1 x - a * m.1 - b * m.2
+    (key vector, r.2)
+
+private def mergeRows : ℕ → List (ℕ × ℕ) → List (ℕ × ℕ) → List (ℕ × ℕ)
+  | 0, a, b => a ++ b
+  | _ + 1, [], b => b
+  | _ + 1, a, [] => a
+  | fuel + 1, x :: xs, y :: ys =>
+    if x.1 ≤ y.1 then x :: mergeRows fuel xs (y :: ys)
+    else y :: mergeRows fuel (x :: xs) ys
+
+private theorem mem_mergeRows {r : ℕ × ℕ} (fuel : ℕ) (a b : List (ℕ × ℕ)) :
+    r ∈ mergeRows fuel a b ↔ r ∈ a ∨ r ∈ b := by
+  induction fuel generalizing a b with
+  | zero => simp [mergeRows]
+  | succ fuel ih =>
+    cases a with
+    | nil => simp [mergeRows]
+    | cons x xs =>
+      cases b with
+      | nil => simp [mergeRows]
+      | cons y ys =>
+        simp only [mergeRows]
+        split <;> simp [ih, or_assoc, or_left_comm]
+
+private def sortRows : ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+  | 0, xs => xs
+  | fuel + 1, xs =>
+    let len := xs.length
+    if len ≤ 1 then xs else
+      let m := len / 2
+      mergeRows len (sortRows fuel (xs.take m)) (sortRows fuel (xs.drop m))
+
+private theorem mem_sortRows {r : ℕ × ℕ} (fuel : ℕ) (xs : List (ℕ × ℕ)) :
+    r ∈ sortRows fuel xs ↔ r ∈ xs := by
+  induction fuel generalizing xs with
+  | zero => rfl
+  | succ fuel ih =>
+    simp only [sortRows]
+    split
+    · rfl
+    · rw [mem_mergeRows, ih, ih, ← List.mem_append, List.take_append_drop]
+
+private def buckets (c : Measurement_B2) (rays : List RayRow) : List (List (ℕ × ℕ)) :=
+  (sortRows 11 (keyedRows c rays)).splitBy fun a b => a.1 == b.1
+
+private def bucketMask (allowed : ℕ) (g : List (ℕ × ℕ)) : ℕ :=
+  g.foldl (fun mask r => mask &&& r.2) allowed
+
+private def increasing : List ℕ → Bool
+  | a :: b :: rest => (a < b) && increasing (b :: rest)
+  | _ => true
+
+private def testBuckets (c : Measurement_B2) (rays : List RayRow) (allowed : ℕ) : Bool :=
+  let groups := buckets c rays
+  let heads : List ℕ := groups.map fun g => (g.headD (0,0)).1
+  increasing heads &&
+  groups.all (fun g => (g.headD (0,0)).1 != 0 && bucketMask allowed g != 0)
+
+private def rayChunk0 : List RayRow := [
+  (2097152, 133499189745178296955451308283406242290032101743375460957433841735911706356889851677286368018431),
+  (262144, 2073409290725975795207811169011755372570439573603346190120580053094667663382867558020655804841983),
+  (2359296, 137671039424715118735310928514327465745925188220356687030869476774055822799500781148402859638783),
+  (4456448, 141842889105098063880337461752717136803993885012240577464257603454881263630676865347443736182783),
+  (8650752, 166873987181567728073819473970296777431935509043616699547429944976078471388516657686073369952255),
+  (6553600, 150186588463678451666636583024712084274954819826035650637100199855123856332072766424669629710335),
+  (32768, 2134031481383627197185711546392692415407505203673393846542255310103192813078207168800115465912319),
+  (2129920, 133629560047661925498481803738542524716079069992731199191814779320920555724372248847772838526975),
+  (4227072, 133759930350147332608003757258191565461530556662582394138706166833884119210851280599681641480191),
+  (8421376, 134542152165059775265130177834891474781250726789187335064507009459974873272851106292530581340159),
+  (6324224, 134020670955118146827045676594541771270062748792596448249158635940427261112481457296522793189375),
+  (294912, 2071453736188694807136091128637412267486768936740816432907426136839513750516583003746718994923519),
+  (557056, 2071453736188694925707190531805308594990430841658879592625479518034332729517501970918598529515519),
+  (1081344, 2071453736188695637133786785170774237038871372733117856285188946376631271433738450049294365884415),
+  (819200, 2071453736188695162849389276025384128882680564582203151568357208363989937985860908799639584505855),
+  (4096, 2135925924841619992232230818836576128335957745253199285060956356576346184152271048530795396333567),
+  (2101248, 133503263817130910347421011212459357731377015887509561573331039325580107452315770742510381432831),
+  (4198400, 133507337889083579319593548103836177190734513187605138995440727005737454818379107195894613671935),
+  (8392704, 133531782320799593152628769452097089126065364211207776902212576063193731448150144567821501202431),
+  (6295552, 133515486032988917263938621886589814301644207996432233854952748482244221713027412097021138436095),
+  (266240, 2073348179646685764330569971184671443222253934831194972219413266042424241285599912135723765989375),
+  (528384, 2073348179646685768035916826778789696798495311183061406197478038324149123004600844444568035262463),
+  (1052672, 2073348179646685790267997960343499218105293127644979671733807725857514419332149907630496822591487),
+  (790528, 2073348179646685775446610537967026203894484148268314147279085478078729888697681510062080263192575)]
+
+private def rayChunk1 : List RayRow := [
+  (36864, 2133970370304337107022920659113636322476628981593121062021168267560395476898944401131272004435967),
+  (2396160, 137805483799153317093450935860845407979277445789058659422696666309312398078766513763581035544575),
+  (6590464, 150724365961430878269858073901359729632557948303525544367892955166551251260159348843108517281791),
+  (4755456, 137939928173591515451591685033885849263989711028935025487815894978977169651228781449597874601983),
+  (8949760, 151262143459183304873078981469231289048070363784821567926619309743592233875571629790640472063999),
+  (5279744, 150455477212555582041594726474445631148257690170770518290085733935709041427586309042489268371455),
+  (9474048, 138746594420220705600430713889021833874279079715299133516427702538188038586785186830998325690367),
+  (2920448, 150321032838117016854115304541556648576448918673243516749530672951162266492698002019124892401663),
+  (7114752, 138208816922467912167871133561301733171670157976352474482265515646265052608946866546118833995775),
+  (69632, 2133970370304337107022920659117006315810709369569762357115590260862763458466023167818148209491967),
+  (4526080, 141981407551489761208345662527343861382886463849980845750379283509780688760240147405457720344575),
+  (8720384, 167428060967131660563426768949183660500142617704824854797667330707940878535960185564764196306943),
+  (2691072, 167921023673403779903954711010651916640781187737282536884436130234482227502340946741729763000319),
+  (6885376, 142119925997879679969863888890502823263386585688224146157084655243858379943212970064761946374143),
+  (3215360, 142889925596934493655851979745753658715549008009211398998524547771126503541328122641949506142207),
+  (7409664, 167151024074349722108725182060763846594037654022905252437517755822897071497879730642240957054975),
+  (5050368, 167012505627958725091271988161812620634617770244237879233514408724985002013925058539748014948351),
+  (9244672, 142396962890661296059389070148493138495990676036329644114457772880750776273965512021795223371775),
+  (135168, 2133970370304337107022920659137226275810483871128070117109245378609565598056419001356057413943295),
+  (4591616, 142372518458945271110313282038097425888204113133915591141668829533790991822508710261421043089407),
+  (8785920, 167036950059674727808266642747938731897492909389029102074269163492937770822010331523227609726975),
+  (2756608, 167138801858491692960126437842143828716747147010372074613221476879669800500014859639710617174015),
+  (6950912, 142902147812792478340288456875394553978792885214523565737471687141227461064886534348440680267775),
+  (3280896, 142107703782021695285427411801301847999691711599527499405447751367361701600446225434089181151231)]
+
+private def rayChunk2 : List RayRow := [
+  (7475200, 167933245889261809052553455269711854517620697866431234696042644671313777680997484820078511783935),
+  (5115904, 167403616535415657846432114403497469236816481676649151944222811433592388908666579657103010430975),
+  (9310208, 142005851983205786157421450678179493990222029869010418710478462350344752392488616241650309529599),
+  (102400, 2133970370304337107022920659123746302477104710659967443339605431692222265420651913723145109897215),
+  (2461696, 138196594706609894135312956114926495929648481497157008459408758585122079457861139857124685250559),
+  (6656000, 150333255053975012654592348443442324474961626411893395289917334203347521863035558039152257662975),
+  (4820992, 138722149988504669535314358986161380632626141296624611391763330079193254151172598865015756292095),
+  (9015296, 150479921644271573642548814268107001777266453799301271978965059591626810251515795820360474034175),
+  (5345280, 151237699027467313272124893695789878420013058289983576874614312351328042095057168196515477323775),
+  (9539584, 137964372605307551516708039956966262506594107581302310249354595701625531130256394599326654922751),
+  (2985984, 150712143745572882469381030019694013734996698698568428464380622178019572933236818006827362942975),
+  (7180288, 137817706015011335126009113327440605222250580401946888082427751634108948273267265636321395212287),
+  (512, 2135985126199682267077434490940396615082083966958215256596479811261182539902505856901484664389631),
+  (2097664, 133499317059926816123950361499939152147572597814793115180453584233527559692771204912171061411839),
+  (4194816, 133499444374675337029330753277794677733707663532207126267801519019019756455915813941814668361727),
+  (8389120, 133500208263166462461613103944927831250518057832306687879896418977361882536634619060708512432127),
+  (6291968, 133499699004172378840091536833505728905977794965390959100500122807025004545399213603988958150655),
+  (262656, 2073407381004747981742897381579658999826954778343960874348504601900073367287076592870152704425983),
+  (524800, 2073407381004747981858689470816975195250525763352668763669472470004048747330106469809975192518655),
+  (1049088, 2073407381004747982553442006240872367791951673404779083816779906479319432135218579915817377398783),
+  (786944, 2073407381004747982090273649291607586097667733370033161394470791656281409121266041864710389825535),
+  (33280, 2134029571662399381868124331165221912553581563262124448882324946419139007012450710953843401752575),
+  (66048, 2134029571662399381868124331165327224845250120448822991330874175708905865107962894219219880181759),
+  (131584, 2134029571662399381868124331165959098595261463569009964279091433567863838823127645326069602516991)]
+
+private def rayChunk3 : List RayRow := [
+  (98816, 2134029571662399381868124331165537849428587234822218470574318340083573390727271630067944406450175),
+  (4608, 2135924015120392176914643603607420628815338722350302682200743315423582431654756519445163169349631),
+  (8704, 2135924015120392176914643603607420628815338818131274005831949011534566877392833984183674623557631),
+  (16896, 2135924015120392176914643603607420628815339392817101813814711997016734702606989136724574312923135),
+  (12800, 2135924015120392176914643603607420628815339009693216602917683707062633700413622800201884143517695),
+  (64, 2135986976242121713166347105693641005242685130000497269537445628663670017645348294688408866883583),
+  (2097216, 133499193723764188179466903696422895723080242245607262608347024184746825461886117754065496541183),
+  (4194368, 133499197702350079457760040939480880897646963049256468987129345245706796507856489269921373456383),
+  (8388672, 133499221573865427127518864397828791945047287871151707259819283927479268036060006943875793913855),
+  (6291520, 133499205659521862014346315425596851246780404656554881744692491986131480569440215518690311899135),
+  (262208, 2073409231047187426037032613154502360922205673751534643637619107807313105545925122934029783369727),
+  (524352, 2073409231047187426040651115943168492029192267033056140758033813001153378044054872291014220941311),
+  (1048640, 2073409231047187426062362132675165278671111826722185123480521919549070408196970283701008945088511),
+  (786496, 2073409231047187426047888121520500754243165453596099134998863176658162196226865714230516133103615),
+  (32832, 2134031421704838827957036945916833962193320089910587305146501167458876767124322095153813483653119),
+  (65600, 2134031421704838827957036945916837253202434732322671615084866282727794201498300134184063216879615),
+  (131136, 2134031421704838827957036945916856999257122586795177474715056970447076163841047646967689369323519),
+  (98368, 2134031421704838827957036945916843835220664017146840234961596511805295578783335941720360590739455),
+  (4160, 2135925865162831623003556218360665018975938400787529436710387201156705893671444122129734247090175),
+  (8256, 2135925865162831623003556218360665018975938403780684789964076377655599539477586958006037939980287),
+  (16448, 2135925865162831623003556218360665018975938421739616909486211436527266956692533950720176589604863),
+  (12352, 2135925865162831623003556218360665018975938409766995496471454730607751409481656371304764010366975),
+  (576, 2135985066520893897848759890464485505722064574602059756230439975069780605690753780719694478608383),
+  (2359872, 137671170718049531038395049559594253525435077437402294453479923925292609244612127831731236538367)]
+
+private def rayChunk4 : List RayRow := [
+  (6554176, 150187113637016100520741291132719404336570068604626721116102653381242742737366219564440718706687),
+  (4719168, 137671302011383943341479170606490090816694442248694898360992753069560429594886734674037646067711),
+  (8913472, 150187638810353749374845999242355773909934792976368661852008314790743060736381042743152680667135),
+  (5243456, 150186851050347276989268377272768668529069543595613164837019019173816178085486241466141325166591),
+  (9437760, 137672089771390417159983896887865114564250631111929001115573134732862742161836578982722819622911),
+  (2884160, 150186719757012864327952480147925851646137443913718036466920905613417775292314153399042041743359),
+  (7078464, 137671564598052767947647412700281765399213171869584535917082188907231841719924274579217983768575),
+  (37440, 2133968400904320922476658843410307366408521807805071685558415483346356249837928541760798258661375),
+  (102976, 2133968400904320922476658843420743156311347135668265018383941385489036233733470820033319475906559),
+  (74304, 2133968400904320922476658843410415969709305106177981214830224700514918633851639064671239617415167),
+  (139840, 2133968400904320922476658843421177569514480032837520428727069810224985358431258841153588597655551),
+  (82496, 2133968400904320922476658843420525949709781427889587523653559909000580664802448722518151061866495),
+  (148032, 2133968400904320922476658843411067589514004896415433974913530690446993812338653473816753831184383),
+  (45632, 2133968400904320922476658843420417346408997833194298047354860568568279822928714584284422101567487),
+  (111168, 2133968400904320922476658843410633176310871702923798617543512142447306229780841837373197107890175),
+  (1088, 2135985066520893897848759890464485505722064574602059756233162234005702710536060627942303431952383),
+  (4457536, 141843024377018368272259344702255277723067390093753600736647935182246190815207417814901616314367),
+  (8651840, 166874528269248942851641355711749406156814536097622805012556753958713314953878736519303567280127),
+  (2622528, 166875009678141786718184840249218375421377451559697376792620191000911958020928015097532588787711),
+  (6816832, 141843159648938670927299889093679536800325595639169312233698417322757279289923515404633926305791),
+  (3146816, 141843911601672122893790112475584107706068342243522524477902145783839822250193083163455364564991),
+  (7341120, 166874257725408335489869185755204550340899734385746704085325055148079559034868168147815969622015),
+  (4981824, 166874122453488031781844329861936139130542883917583894033756909079021804448875691344175414937599),
+  (9176128, 141843430192779277974262316436270986308406781858700854143321044813094513071867425371318098364415)]
+
+private def rayChunk5 : List RayRow := [
+  (70720, 2133968400904320922476658843413680650751717508660596422207893532446716041576524811979944293861375),
+  (136256, 2133968400904320922476658843434236293681185536251504063523732731577234527224489077415580655454207),
+  (42048, 2133968400904320922476658843434634505784056600640061609299670516979066953457529759456722515167231),
+  (107584, 2133968400904320922476658843413792545061614683197819806172893485719725651810983021378510695467007),
+  (50240, 2133968400904320922476658843414414545784282404383599889545090849742983499840947199389672934508543),
+  (115776, 2133968400904320922476658843434012505061389490057973606405624053977246477375192128387279523710975),
+  (78912, 2133968400904320922476658843433900610751491444512542433979853194162395871762977742151983572223999),
+  (144448, 2133968400904320922476658843414016333681410468986834555308382157799310078230150340511801524914175),
+  (2112, 2135985066520893897848759890464485505722064574602059756249495787617432387807217023073467042400255),
+  (4458560, 141843406321263930293647984611924681940046677192241124525720590892202628133879711532040938620927),
+  (8652864, 166874146325003379440747644954285656856983428894914640961536332521674862567295012852807096109055),
+  (2623552, 166874245789650661633278757294033808175280012285670102242825034410507551045555054104360040564735),
+  (6817856, 141843923537429796706958507472761276587848944965341160908093060649037124475988164649249066223615),
+  (3147840, 141843147713180997114131494096502367918544992917350675836174609681019331606441224181167445542911),
+  (7342144, 166875021613899460574775268710389117586997173659773978667787318961943320552553919403315738740735),
+  (4982848, 166874504397733595192738040619399888430373991120292058117444437739519611377772205272999107004415),
+  (9177152, 141843048248533715952873676526601582091427494760213330386915496326597430295507921916505996953599),
+  (71744, 2133968400904320922476658843413996587626722605534862635933457494240712277348346973684309219641343),
+  (137280, 2133968400904320922476658843433920356806179290005582233865309906042361995566669400891743571838975),
+  (43072, 2133968400904320922476658843434002632034045544862788557084727204370889925772387684237757377447935),
+  (108608, 2133968400904320922476658843414424418811626313660920699854384688829464571556170448373245002418175),
+  (51264, 2133968400904320922476658843413782672034270773920498995896266753856703934638072562657265848453119),
+  (116800, 2133968400904320922476658843434644378811400545835246658653234473808882859602646993868571882326015),
+  (79936, 2133968400904320922476658843434216547626497690758464263670943126920727757963110208938147876734975)]
+
+private def rayChunk6 : List RayRow := [
+  (145472, 2133968400904320922476658843413700396806405372112568341615485303228773197000640969069763820029951),
+  (1600, 2135985066520893897848759890464485505722064574602059756238606751876120813301417564310837547534335),
+  (2360896, 137671552662295094101912492605109416554553229614072425427659429061338303542093369109249887602687),
+  (6555200, 150186731692770538151976383511101413848877826480101164250189081370293547329591443458323576293375),
+  (4720192, 137672065899875069468514056697520416874930746600904780128561866309513448091381433489916743944191),
+  (8914496, 150186874921862624637316183999119792934550308728379420395387628114011827071438131321244090402815),
+  (5244480, 150187614938838401726798192516004649504454027843602406309973259463227826971756720070336053282815),
+  (9438784, 137671325882899291032949010796834788506014326759719119364337575105590138886669447349129859598335),
+  (2885184, 150187101701258426696717387769543842133829686038243593349168031237047385921416496687445322008575),
+  (7079488, 137671182653807204884129969654766602370095019692914404959236237383866562643770600483985470556159),
+  (38464, 2133968400904320922476658843410623303283527766708079627975516045456182109922279525222763306452991),
+  (104000, 2133968400904320922476658843420427219436341751451084917417055160269993326388179965267082514302975),
+  (75328, 2133968400904320922476658843411047843459317023983995995769371720662384640391622751910132098041855),
+  (140864, 2133968400904320922476658843420545695764469264403161263769782314654535417540913026178781633611775),
+  (83520, 2133968400904320922476658843421157823459792196323946688627180958183711020914122104675244163762175),
+  (149056, 2133968400904320922476658843410435715763992978609419193990717223912208221019997353760147488409599),
+  (46656, 2133968400904320922476658843420733283284003217411478148338080347400003145495333006232945201022975),
+  (112192, 2133968400904320922476658843410317239435865744020790675142745133950160784917818421093518197950463),
+  (8, 2135987034055947945856625624904679892435203916345522910559241775011888676493289659556866115501119),
+  (2097160, 133499189869509106056201795640063012709814856134070204759024878687436565851102768875953073421375),
+  (4194312, 133499189993839915158648456178908574746520066159184242458361808047552560603297689210486681238591),
+  (8388616, 133499190739824769773328419411981946966751326309868468654383384208248525489689752373800804023359),
+  (6291464, 133499190242501533363541777256599698819930486209412317857035666767784548747645982813096075328575),
+  (262152, 2073409288861013658671224339141216215956432264232977079292987563794737247946412124167640637766719)]
+
+private def rayChunk7 : List RayRow := [
+  (524296, 2073409288861013658671337417353362032553525595273024626078000522764137287576260189654567123680319),
+  (1048584, 2073409288861013658672015886626236932136085581513309906788078276580537525242011786987254554033215),
+  (786440, 2073409288861013658671563573777653665747712257353119719648026440702937366793455022282593288584255),
+  (32776, 2134031479518665060647315465127821838744561918868306142123638034643366746527902503534600254389311),
+  (65544, 2134031479518665060647315465127821941588596751443683776809211944477773307949410614467405581122623),
+  (131080, 2134031479518665060647315465127822558652805746895949584922655403484212676474917505202085307612223),
+  (98312, 2134031479518665060647315465127822147276666416594439046180359764146586430791098670759709146872895),
+  (4104, 2135925922976657855693834737571703906168457140738647102300001112006588403566430863680521768008767),
+  (8200, 2135925922976657855693834737571703906168457140832183207089178898771624232860289117839565946616895),
+  (16392, 2135925922976657855693834737571703906168457141393399835824245619361839208623327962329388760955967),
+  (12296, 2135925922976657855693834737571703906168457141019255416667534472301695891447964120983488457342015),
+  (520, 2135985124334720130539038409675524392914583360947085397210041107918535244469009617786620372646975),
+  (2130440, 133629687486741253767731344313418847164656556648053867877600678465233384957745631108342035315775),
+  (6324744, 134021180711435465119776374119521356587161062673859073953001861738585518095026062186052888624191),
+  (4260360, 133629814925820583775558396630225349923200222152658093798408681735014995990105454670701055245375),
+  (8454664, 134021690467752785151084583386431122214225555403307130663869014473559792345325531401658976762943),
+  (4325896, 134020925833276805104122269486857087291404239524976123917413255219919043618886304960980458732607),
+  (8520200, 133630579560296563822520710531064366474462215175894662668185874719450429197887964794438470925375),
+  (2195976, 134020798394197475096295217169734339125750404734146042683659658252394158323871925896301887159359),
+  (6390280, 133630069803979243791212501263838355440287553160220750644373128286732880684933940076512831142975),
+  (266760, 2073346268060495814329069353882035913864763364193559132738299798664429985689339034135104716864575),
+  (791048, 2073346268060495825792825423012776710598986525776893235198977077365143793782652979170971550284863),
+  (533000, 2073346268060495814444974521331497925885427776116821997264664108613825680394152695459409323686975),
+  (1057288, 2073346268060495826256446092810624758681643885846336773181721510941802250277098000824295436123199)]
+
+private def rayChunk8 : List RayRow := [
+  (541192, 2073346268060495825561015088113852686557658564800985609042166026722514128783428290416488324594751),
+  (1065480, 2073346268060495815140405526028269998009414247656262034839879004977879403842210399928661442624575),
+  (274952, 2073346268060495825445109920664390674536993865254200542882445762634894389741820170121148877569087),
+  (799240, 2073346268060495814676784856230421949926756599963296295223778617262996903010970919304302716582975),
+  (1032, 2135985124334720130539038409675524392914583360947085397210126178510265479084875965841636580195391),
+  (4228104, 133760057913557469979699958372650635988493153649904615920680553078768009622962865622026854399039),
+  (8422408, 134542662418700329967647517515990494286849781077791626962549510439052173423982763170007813782591),
+  (2163720, 134543170807378749872042460854756579176808506037401211135394723774258821387462361689458763430975),
+  (6358024, 133760185476967609089973671227460202450393571686038821695509769270173924141286944814858981407807),
+  (2229256, 133760948992466307214916040278373223796303002923156100015030733819041819565790345845390554758207),
+  (6423560, 134542407291880051747100091804476665709328408825003592426747464567138430443614580356488652454975),
+  (4293640, 134542279728469912636826378948718980090306478382455487954985867349120474232994107433134964407359),
+  (8487944, 133760440603787887310521096938659019749222765557132617145253139457223129910014353595418044070975),
+  (529416, 2073346268060495818034529287688299984038098742052272245115431282100437412606286997265302823173183),
+  (1053704, 2073346268060495840614665158237832991198169499780548078407804913206410988433777106778476726254655),
+  (271368, 2073346268060495841077041967702077056712799452161698146510232420415532292493755618889602832596031),
+  (795656, 2073346268060495818150547533349907812655855718767812201181634173315096430208137343712784511204415),
+  (279560, 2073346268060495818844960834137367535406001923603910430425909845111433240688111680950217833774143),
+  (803848, 2073346268060495840382628666914617333962653823133861016169970973077727971057591532145257087040575),
+  (537608, 2073346268060495840266610421253009505344895984108971017036531344446742371601214165213298610469951),
+  (1061896, 2073346268060495818382584024673123469891371108913410319256245600485985354773606148354614938893375),
+  (2056, 2135985124334720130539038409675524392914583360947085397210636602060646886780070595407220004944959),
+  (4229128, 133760439857803032695841133705585338996887007680315486893020257343688888455620752772578453552191),
+  (8423432, 134542280474454767251506342181792043778433240807006810094796137556978162551384632936923619458111)]
+
+private def rayChunk9 : List RayRow := [
+  (2164744, 134542406918887624439760110187939362535003783297395671215803641030732486716759105250249348807743),
+  (6359048, 133760949365458734522256021894909292842209637546232405000108486443331841632021298613437254925375),
+  (2230280, 133760185103975181782633689610924133404486937062962516711452863746646717465445251177979130739775),
+  (6424584, 134543171180371177179382442471293882351133131565009132347359394411427580504707095926864916577343),
+  (4294664, 134542661672715475352967554282917430598723018653240304823760087331957300495981496797386008230975),
+  (8488968, 133760058659542324594379921605724316740828911526721746173934282293065066467745725576033294416959),
+  (530440, 2073346268060495818381905555400248570308811122392516724179144909924859036921515923284544243956799),
+  (1054728, 2073346268060495840267288890525884404927455970068647983379586161518416529080627134808602776239167),
+  (272392, 2073346268060495840382289432278179884171373829452501747080375799129694284142704419106065046633535),
+  (796680, 2073346268060495818845300068773804985197281916162836442046392424979799791467310364140931095002175),
+  (280584, 2073346268060495818150208298713470362864575726208886189562172440547492694819327919653238099475519),
+  (804872, 2073346268060495841077381202338514506504079445843057415600848441464328794799031991059961722502207),
+  (538632, 2073346268060495840613986688964958091615609513820871112065770943235499646344753396314339409984575),
+  (1062920, 2073346268060495818035207756961174883620658728573165840193552819762326545848766481466540367608895),
+  (1544, 2135985124334720130539038409675524392914583360947085397210296319693725948316607364914976312589375),
+  (2131464, 133630069430986816483872519647301360798067425358745733489895822478355917372792306042616876694591),
+  (6325768, 134020798767189902403635198786270716703761537083355251725203928604713160804816719736691936525375),
+  (4261384, 133630578814311709207840747297990377190021959572944628358976051327505799633586758024800561593407),
+  (8455688, 134020926579261659718802232719929842447426504223394542000246584149366343827369224517970794970175),
+  (4326920, 134021689721767930536404620153358367058203290704888712581546109094493899832038106101380520410175),
+  (8521224, 133629815671805438390238359863299339207640477755608128108128928677341033249602155697050844462143),
+  (2197000, 134021180338443037812436392502984979009149930324649864911968014936647923309276762602374719142975),
+  (6391304, 133629687859733681075071325929955841806876684449528885032588407823991755965082759398949869648959),
+  (267784, 2073346268060495814676445621593984500135476606562545340501461591834880000129992511014739316374591)]
+
+private def rayChunk10 : List RayRow := [
+  (792072, 2073346268060495825445449155300828124328273858093734868870206491023177724554927558061490778995775),
+  (534024, 2073346268060495815139727056755395098426854260854760125394989742346454894261017705234507137875007),
+  (1058312, 2073346268060495825561693557386727586140218550480054261017432271723890094533738790387708880550975),
+  (542216, 2073346268060495826255767623537749859099083900167268121206965689490807692221982995109786760051775),
+  (1066504, 2073346268060495814445652990604372825467987762918323906710063794795631597670540884410275508321343),
+  (275976, 2073346268060495825792486188376339260807706532937358909211726772527241866664741085487341528742975),
+  (800264, 2073346268060495814329408588518473363656043357594310087461127247642928296265512936681379996957759),
+  (72, 2135986974377159576627951024428768783075184523989367410149645795853340206298036725631384813536319),
+  (294984, 2071453674644944301428725742909674400874919327318026889579897096116968660101677863104981722170431),
+  (819272, 2071453674644944657153218633300082105383070728124120739957111113400494057098939257569341312304191),
+  (589896, 2071453674644944301432457323910489742432148726627057878109263785383532968025141827911947705615423),
+  (1114184, 2071453674644944657168144957303333290052539900397858860202760717272326423313086741707550449697855),
+  (655432, 2071453674644944657145755471298481966946957204393216264513829003633730486362674136483174174131263),
+  (1179720, 2071453674644944301454846809915381791775525122481243809285463792473571566712063240172935739049023),
+  (360520, 2071453674644944657142023890297656443830279380121799442112645241491083343493165781949558311322687),
+  (884808, 2071453674644944301439920485912120425546607525245119855167997115725656365551871366308076722291775),
+  (2101320, 133503267920047610672187093982132781584207960167499435711706670705424010347540309976342547366975),
+  (6295624, 133515502444655718730924098001973879788290944762711840227684635743820762612349263032621121635391),
+  (4202568, 133503272022964311052926891764036328795479894082954137832692884390429451245706691862079903597631),
+  (8396872, 133515518856322520253883289129588068633378671164456274583026108389562001921013914053859203843135),
+  (4210760, 133515494238822317969444502438166785365747104712025558371516373008975958484404170420552124564543),
+  (8405064, 133503296640464513337365678455457612063111497575682350558606178694780280638288109903309910803519),
+  (2109512, 133515490135905617588704704656263238154475161536496482121929269608241128299997457808849756980287),
+  (6303816, 133503280228797711814406487327843423218023761913863542074663816333309652043383128156106817242175)]
+
+private def rayChunk11 : List RayRow := [
+  (136, 2135986974377159576627951024428768783075184523989367410149645795853340283669289196730250690528319),
+  (557192, 2071453674644944419999938224289739582039477060160727765651519239269387152820422918676529505338431),
+  (1081480, 2071453674644945131438068455294078516991437357319815801382550490278935023083351586436399121794111),
+  (327816, 2071453674644945131451750918963699391019962748856356427486136627230250122462639052206207458575423),
+  (852104, 2071453674644944420003782883502674412120882651213131821458977969248234669240530059780469548876863),
+  (393352, 2071453674644944420025154665598244239063075140470636901754966002240809760730923310376738455782463),
+  (917640, 2071453674644945131430379136868150544260876104975888823047226200943391391341287276212392218821695),
+  (622728, 2071453674644945131426534477655185786565334234488593073737759709395623416657108052248708081747007),
+  (1147016, 2071453674644944420011472201928593437420413469499204582149372103720574203087563761747186025464895),
+  (4198536, 133507342116331088746806291412355163080270688444796523608977523116258492858140866453568606929983),
+  (8392840, 133531799229789631029400887722863402759532962030031006848116416135795389481858064753434432603199),
+  (2105480, 133531814273817532425446812923176409200863354210278200481238253950805983582659298249374020109375),
+  (6299784, 133507346343578598229992749733104272328247808440122437399787254291925218321227957140635714028607),
+  (2113672, 133507369842101518592411591574915497265532512727358251070600654934610198526139354542299710194751),
+  (6307976, 133531790775294612063027971081365184263578669004407763802693353390641986524250088177415179174975),
+  (4206728, 133531786548047102579841512760616075015601521790075356361147673597154840154498168414323534169151),
+  (8401032, 133507354798073617196365666374602490824202093328104563786742868501779183518673291970335584781375),
+  (264, 2135986974377159576627951024428768783075184523989367410149645795853340747896803915237054895588415),
+  (557320, 2071453674644944420010793732655718229305748985532786397382572620400954745386130715696193907688511),
+  (1081608, 2071453674644945131427212946928060377615789723002745450391115733708804434287178200863090824676415),
+  (327944, 2071453674644945131430039902231712477405387116403480374578743865028752368196252205869564046574655),
+  (852232, 2071453674644944420025493900234681071790146138138513733996561420142570975279974036263815585170495),
+  (393480, 2071453674644944420003443648866237579393811653545254989217382551346474383146508770907000829609023),
+  (917768, 2071453674644945131452090153600137457875451737428764875954618963144890074062703559562644040942655)]
+
+private def rayChunk12 : List RayRow := [
+  (622856, 2071453674644945131437389986021203925940981868805663424729194465965754933908310874835624788984895),
+  (1147144, 2071453674644944420000616693562614790154141544127145950418318722589007538976885401741130033235007),
+  (4198664, 133507354052088762581685703141529118603970832896812023223187932045976194978262690010858977723455),
+  (8392968, 133531787294031957194521475993689447235832781660151268189635889462743781386871692781475172680767),
+  (2105608, 133531790402302184755687989464828498153463038367849021969615844720079492092182748257253567988799),
+  (6299912, 133507370215093945899751573191452183375648142241483735433544722424743669887158442496424102822975),
+  (2113800, 133507345970586170922652768116567586218132178925996953036843186801792675415238306200119731520575),
+  (6308104, 133531814646809959732786794539713095310978984846836942314315762621369406469756075183144041415743),
+  (4206856, 133531798483804776414720924489790030539301702159955095019628200270207376704513977399891204211775),
+  (8401160, 133507342862315943361486254645428535300501948876089064172532459572062409853580905426653624108095),
+  (200, 2135986974377159576627951024428768783075184523989367410149645795853340438411794098395585798177855),
+  (295112, 2071453674644944301439581251275682667223223034398844310756236509314236794555389673732216163632191),
+  (819400, 2071453674644944657142363124934093585089454875515809178410962388896064010190769885603603054298175),
+  (590024, 2071453674644944301454168340642506275128756140788692720461942579650732192634562124869769566848063),
+  (1114312, 2071453674644944657146433940571356249465308195181235737110463298443691587616676215845382862636095),
+  (655560, 2071453674644944657167466488030459007534188909609839387606126422462365786286599407873743730476095),
+  (1179848, 2071453674644944301433135793183365259078917708319608966932784998206372806330157688743515847099455),
+  (360648, 2071453674644944657152879398663644964123895232730111003658793965995513854628849899443698538611775),
+  (884936, 2071453674644944301429064977546112159198303818164302433991657702528388695325674301209244250113087),
+  (2101448, 133503279855805284507066505711306737107908131557913114609119667957854413379064029680198110643263),
+  (6295752, 133515490508898044896044686272799924264590791331230280852406697393481855428764787207227054195775),
+  (4202696, 133503295894479658722685715222384239842880236863781495627517881943869572102614575014373958321215),
+  (8397000, 133515494984807172584124465671240157585978364301493155832471228579457179721514761858244417651775),
+  (4210888, 133515518110337665639203325896514696413147411574988677122071252819081244911418068144568880038975)]
+
+private def rayChunk13 : List RayRow := [
+  (8405192, 133503272768949165667606854997109701015711154794854992763781181141340624008894972279417825363007),
+  (2109640, 133515502071663291423584116385437193678175314967978041497207207958580499711096679162645793702975),
+  (6303944, 133503268293040037979527075598669467694323590523449863177250819080879713239374153980653223248959),
+  (1, 2135987035862630015628196828630024857659970128418804961841172863046896880528189766522535506083842),
+  (2097153, 133499189749063634739849761013301766365650312818084671701233561640646858216084005304525970735106),
+  (4194305, 133499189752948972524301219155140690179297350631369485379337840683150483035561813875417424068610),
+  (8388609, 133499189776260999231009968006174233061179577511078367447963514938172231952428665297467609186306),
+  (6291457, 133499189760719648093204135438818537806591426257939112735546398768157732674517431015963380154370),
+  (262145, 2073409290667695728441042830578301023926251845185522155407217787804044837937076665918704947560450),
+  (524289, 2073409290667695728441046364272430580694911011780523641244249442771838589174992909131122565185538),
+  (1048577, 2073409290667695728441067566437207921306866011350532556266439372578601096602490368405525191720962),
+  (786433, 2073409290667695728441053431660689694232229344970526612918312752707426091650825395555919145730050),
+  (32769, 2134031481325347130418886668853165209886788226023234855779173520245073248536252186349060688445442),
+  (65537, 2134031481325347130418886668853165213100664314541215406863097704927398453580658173914646828810242),
+  (131073, 2134031481325347130418886668853165232383920845649098713366642813021349683847094099308160449773570),
+  (98305, 2134031481325347130418886668853165219528416491577176509030946074292048863669470149045817901580290),
+  (4097, 2135925924783339925465405941297048871393223351362119529349676505183541253546741321659358690410498),
+  (8193, 2135925924783339925465405941297048871393223351365042532624338311019948623212173887698670570176514),
+  (16385, 2135925924783339925465405941297048871393223351382580552272309146038392841204769283934541748109314),
+  (12289, 2135925924783339925465405941297048871393223351370888539173661922692763362543039019777294291959810),
+  (513, 2135985126141402200310609613400869358139349573020367448490653601781724811957987995226987055611906),
+  (295425, 2071451826409186926904409002773546594187810744338464015455449343444348406805808104644771171074050),
+  (819713, 2071451826409187282965094018955855712160412826990927478673441569628413889823024188329463644225538),
+  (590337, 2071451826409186927020204625705097661885585541646852484145922280488209601226672395627973895585794)]
+
+private def rayChunk14 : List RayRow := [
+  (1114625, 2071451826409187283428276510681744036434878079110358437976350718294718980928559870061139296583682),
+  (655873, 2071451826409187282733502773093701416314765043716309482258615717965594992677550977181257828466690),
+  (1180161, 2071451826409186927714978363294404068072234325497041998767182012723151997440882641508582050299906),
+  (360961, 2071451826409187282617707150161834402100356309293886409060146362680234593123124891508549978488834),
+  (885249, 2071451826409186927251795871568199797281135136263576434956276445815347701201785165087401272475650),
+  (2101761, 133503391135764767300318517158887791664537255575945389425130685814587577982865420095398720110594),
+  (6296065, 133515995307524350286331677592101596434150758275320346661111770672260011554638495853164783271938),
+  (4203009, 133503518454398625990150367078582241064319454890538541096450401589975214968997868473757114368002),
+  (8397313, 133516504582059785045659077270879394033279268179269657058792684960003204227295166369211900559362),
+  (4211201, 133515740670256632906667977752712697634587221702827041008805931247251372436460058605038738669570),
+  (8405505, 133504282366201778129141466596748937463012650773712812407904796303951133173334073791472010854402),
+  (2109953, 133515613351622774216836127833018248234804735036550992247678204119525069998741040324566052831234),
+  (6304257, 133503773091666343369814066917971139863883853518080604920415870663869275049090833373310601986050),
+  (1025, 2135985126141402200310609613400869358139349573020367448490656260237716381789733802841107616759810),
+  (558081, 2071451826409187045475511939636309664501811716158414176407303525211677538687066057015415085203458),
+  (1082369, 2071451826409187757249505662878501233432920201828733642135169073116946629864989444415071233507330),
+  (328705, 2071451826409187757712649283968121934918786163909564199385414300699028767447257333172717916520450),
+  (852993, 2071451826409187045591311096261147790634897222568220073089492400784840794439657473573394093441026),
+  (394241, 2071451826409187046286053030602972249028607835503303263921243374115115839512277698549636705812482),
+  (918529, 2071451826409187757017907349626929388841599956310435664944740330885524950337150797211704555470850),
+  (623617, 2071451826409187756902108193001143442441869169666407120370568249741993722021355747736018412371970),
+  (1147905, 2071451826409187045822909409512403727276096593188250058779014940962665729366806176874282887938050),
+  (4199425, 133507465211602774056942512192103534937542461156124912139315992586392390952384990013206110404610),
+  (8393729, 133532291610876377312827657724964566513160736210034276034760054472367861351650887499001079791618)]
+
+private def rayChunk15 : List RayRow := [
+  (2106369, 133532800842673096443189017843514202162171063920080180728119521588434464319741581722679731814402),
+  (6300673, 133507592534121970531225820253636908150970932036232422243565609700146936067685164943296409632770),
+  (2114561, 133508356410957082610153796495253290226840500256929483186258899188473674441432221343344996384770),
+  (6308865, 133532036965837984364261041601897820086302070420287000515248685415098699448917879307815449264130),
+  (4207617, 133531909643318787889977733540364446872872737502668751887310273670902951364298572962168910118914),
+  (8401921, 133507847179160363479792436376703654577829310509372839969210637441965868504022395704110104444930),
+  (2049, 2135985126141402200310609613400869358139349573020367448490672210973665800780208648525830980501506),
+  (559105, 2071451826409187045822888207347626377022513328064299490505068407844877025796565600587846412009474),
+  (1083393, 2071451826409187756902129395165920773412195903682474382141001576237730033306110089998387189514242),
+  (329729, 2071451826409187757017896748544540699252365925417547900930116208624141885347440987865700100079618),
+  (854017, 2071451826409187046286063631685360900051328804180424414928809181660495281950065348478060646760450),
+  (395265, 2071451826409187045591300495178759139612176253891098922081958494711360189982819515014416879976450),
+  (919553, 2071451826409187757712659885050510624508020194802451963400070324432310670417916833888169099395074),
+  (624641, 2071451826409187757249484460713723902462593467812666380364767648093109156561184793522149183848450),
+  (1148929, 2071451826409187045475533141801087014755394981282364744681281959801365080238256324671298288615426),
+  (4200449, 133507847155848336773083687525670111695947083620894948076615496413671429581332691848847681519618),
+  (8394753, 133531909666630814596686482391397989754754964373608624131966481152652010275342571951006857428994),
+  (2107393, 133532036954181971010906667176381048645360956962894539832980964005093025988363903045230225653762),
+  (6301697, 133508356422613095963508170920770061667781613679245904572616852033489749897745096503634591612930),
+  (2115585, 133507592522465957177871445828120136710029818613916000857239558327029698592321981152453541888002),
+  (6309889, 133532800854329109796543392269030973603112177377472641410419144470338975761245249354711682908162),
+  (4208641, 133532291587564350606118908873931023631278509339094403790135748462517640421556579879609859964930),
+  (8402945, 133507465234914800763651261043137077819424688044602804031943035086585667856024385237915260813314),
+  (1537, 2135985126141402200310609613400869358139349573020367448490661577149699521453225418069348737875970)]
+
+private def rayChunk16 : List RayRow := [
+  (296449, 2071451826409186927251785270485811117333529370924630324193416902232965541850055895595791543435266),
+  (820737, 2071451826409187282617717751244223062764705543524949213319476748904614941198893081291368645787650),
+  (591361, 2071451826409186927714957161129626708177022794819149777241454950190412969242186679683027485065218),
+  (1115649, 2071451826409187282733523975258478737643463512178435090777268515046380979333849933904508516302850),
+  (656897, 2071451826409187283428255308516966715106179610648232829457713871949882413262735759022611973275650),
+  (1181185, 2071451826409186927020225827869875021780797072324744705671665293756898048415843203138251825348610),
+  (361985, 2071451826409187282965083417873467051496063592759864674414127134139982960737730844231368341454850),
+  (886273, 2071451826409186926904419603855935274135416509677410126218324837762679985148012219821104264642562),
+  (2102785, 133503773080010330016459692492454368422942740069457154062125591395111001089597132386299273281538),
+  (6297089, 133515613363278787570190502258535019675745848467636423458013599105788544956114190760429542965250),
+  (4204033, 133504282342889751422432717745715394581130423876465910691316262398459875759109248975912330067970),
+  (8398337, 133515740693568659613376726603746240516469448564997903429468745851803612855968936633579428118530),
+  (4212225, 133516504558747758338950328419845851151397041317098794638145821091400382798261134025394575638530),
+  (8406529, 133503518477710652696859115929615783946201681787785442813054886231415891373697538974040159682562),
+  (2110977, 133515995295868336932977303166584824993209644844234915450792326421945955587740191102024657666050),
+  (6305281, 133503391147420780653672891584404563105478369024568840283436915819295270932833966767133413343234),
+  (65, 2135986976183841646399522228154113748299950736062649461431576883888347211078523738856115876661250),
+  (2129985, 133629564030133154506895851881507409792597116450709987943156473105927808266091878957548201576450),
+  (6324289, 134020686885003063023693510892197383311222071101377297171158634654330043220188610882360381016066),
+  (4259905, 133629568012604383569640447266407613003801605997708869022332373160634043549924085640131405416450),
+  (8454209, 134020702814887979274671892431788313487067836499178238420991842716934969383103663184885965654018),
+  (4325441, 134020678920060604898204320122426624895729670377963284213412025593373941547216732266021133486082),
+  (8519745, 133629591907431757946108019575808832271028543279702155497383781910661456604177892913275784398850),
+  (2195521, 134020674937589375835459724737516539015552988040769820067368228118828940446432896669602476460034)]
+
+private def rayChunk17 : List RayRow := [
+  (6389825, 133629575977546841695129638036208019426210585091706631180682676428217764624311211696914746574850),
+  (266305, 2073348119909617328393023076893964082929832354498813095476705772585874228989879198177762423605250),
+  (790593, 2073348119909617339519929753124705907228999847565501219408717018376410220796650117037819468711938),
+  (532545, 2073348119909617328396645113376759770805478117371414434962503115082809268197500592662780051458050),
+  (1056833, 2073348119909617339534417899055888658731582890067671507766853363473794453189995061273533899343874),
+  (540737, 2073348119909617339512685680159114531477708348785003749192281221009226550817124579539146376218626),
+  (1065025, 2073348119909617328418377332273533898059352694607022471877287045327600440985455852297187229698050),
+  (274497, 2073348119909617339509063643676318843602062576924167340121430931582447501208470743397084285634562),
+  (798785, 2073348119909617328403889186342351146556769643116617113934097753300372198191078466404428336334850),
+  (129, 2135986976183841646399522228154113748299950736062649461431576883888347213496375378085374226087938),
+  (4227201, 133759934336503899400869263543018411415498137818436166136707942649594395706625910323482692960258),
+  (8421505, 134542168110486042599583844699925819140800697235697608267479927332091553793046685203006633295874),
+  (2162817, 134542183997632243221596186679262259293611907390691119551245147670039775851002252386960731553794),
+  (6357121, 133759938322860466248065317069731210367432525882045381387067203489687424719232334731594780655618),
+  (2228353, 133759962182719800564469766102572242284492195608222414944084757484319063714452198654172519743490),
+  (6422657, 134542160137772908905191737646441011997753154352786558631508498556148220706681932384504448565250),
+  (4292737, 134542156151416342057995684119698584322158719026476900684090651603378802559096185929462693511170),
+  (8487041, 133759946295573599942457424123206173408020938190528460963260951033694452521517309423288754126850),
+  (528513, 2073348119909617332098373466182211893274732918397768488067626435205953927385737841518725002444802),
+  (1052801, 2073348119909617354341331310277697148514445514274260159987390121396930821821724955275542766043138),
+  (270465, 2073348119909617354355780585573454775561777700286171278108664849979129081770758559708084871118850),
+  (794753, 2073348119909617332101999036359137137919037823920128487360942020801228009004042814749375557812226),
+  (278657, 2073348119909617332123699452008745254254979892821257091981373526915253519246017141933057024999426),
+  (802945, 2073348119909617354334080169923846659225835649379050832306310072804083039134399523346205286350850)]
+
+private def rayChunk18 : List RayRow := [
+  (536705, 2073348119909617354330454599746921414581530716909523643905806481376873915494637610108450741698562),
+  (1060993, 2073348119909617332109250176712987627207647679862178784752910792501120217275526597493410930638850),
+  (257, 2135986976183841646399522228154113748299950736062649461431576883888347228003485213460924322549762),
+  (4227329, 133759946272261573235748675272172620884510445756877925642862722731697102978542330680031452336130),
+  (8421633, 134542156174728368764704432970732117562412680352244129500943771811424950849854910030305761955842),
+  (2162945, 134542160126116895551837363220924221273555509805048811093650553334686130488922416655103514644482),
+  (6357249, 133759962194375813917824140528088994442176777940193549474852486517878722413559534347646404661250),
+  (2228481, 133759938311204452894710942644214458209747943550074246856299474456127795034344669789221088661506),
+  (6422785, 134542184009288256574950561104779050017809551938428867089103092891501895082981438867461858398210),
+  (4292865, 134542168087174015892875095848892285900546735909930379450626807124045434516507631853263757774850),
+  (8487169, 133759934359815926107578012394051963939008630252086701457106170951591774263820559817840187674626),
+  (528641, 2073348119909617332109228974548210286595692680283400859906735445185135615358841275476622799015938),
+  (1052929, 2073348119909617354330475801911698755193485716470763549104010993674414328432947206640467863146498),
+  (270593, 2073348119909617354334069568841457988919858149576508355147244272882257581935165232848670006710274),
+  (794881, 2073348119909617332123710053091133924560957392588723529844497656800190569474280310709950141698050),
+  (278785, 2073348119909617332101988435276748467613060324152662049497817890916290987789999316723582634037250),
+  (803073, 2073348119909617354355791186655843445867755200088713755267730649900954567984212520956720343683074),
+  (536833, 2073348119909617354341310108112919807902490514713020254789185609099390437897635029494625837518850),
+  (1061121, 2073348119909617332098394668346989233886687917976546412913801782521938558316642834286613326991362),
+  (193, 2135986976183841646399522228154113748299950736062649461431576883888347218332078656543890924904450),
+  (2130113, 133629575965890828341775263610691238343641206097910536894597285253731282286214740976495172263938),
+  (6324417, 134020674949245389188814099163033300814865835926682607849908511199364207025203277372057720987650),
+  (4260033, 133629591884119731239399270724775270105889785292109966925212999561688484674430033785487026561026),
+  (8454337, 134020678943372631604913068973460148494355366149788859778492591754444467451202575982332745883650)]
+
+private def rayChunk19 : List RayRow := [
+  (4325569, 134020702791575952567963143580754789888442140727352662855911276555864457986227654844124449742850),
+  (8519873, 133629568035916410276349196117441175168940363985301057594503155509607029986781780143470259740674),
+  (2195649, 134020686873347049670339136466680621511909223215464509388618351573794791148528065555455232974850),
+  (6389953, 133629564041789167860250226307024190875166495444506082229241864280414305111298185053517872373762),
+  (266433, 2073348119909617328403878585259962476250792143322843646599017370887768842734586956337053584859138),
+  (790721, 2073348119909617339509074244758707513908040076700402787808540478976606653179476692604137930498050),
+  (532673, 2073348119909617328418356130108756557447397695019475537207126280502393722818917914474688473473026),
+  (1056961, 2073348119909617339512706882323891872089663348337474644566500315797544847505581560265452873064450),
+  (540865, 2073348119909617339534396696891111318119627890515200612392634268685476171008647915922777498984450),
+  (1065153, 2073348119909617328396666315541537111417433116958961369632663879908016000871148365860828904169474),
+  (274625, 2073348119909617339519919152042317236923022347789265771721607470982251083332754003206315920334850),
+  (798913, 2073348119909617328393033677976352753235809854292586562811786154998477598953480543620687271567362),
+  (9, 2135987033997667879089800747365152635492469522407675102453373030236565831240838876091623906738242),
+  (2359305, 137671039552931265622325659101285734093366115846545163528974056625416487810463200021050067779650),
+  (6553609, 150186588976543039214345669653723810173452490967420681267528404914343378698011824945897249177666),
+  (4718601, 137671039681147412509340389688245593309470861319993047528459878965229898249900237625819232469058),
+  (8912905, 150186589489407626762054756282737126940613979956065119399337852462015645585731137487450310443074),
+  (5242889, 150186588720110745441365715636282452033015478735966206866958285669460676875721279509176059428930),
+  (9437193, 137671040450444293831428773210004748606099334160680351525374813004110357146408208818273597259842),
+  (2883593, 150186588591894598554001149330496472719653240357371225001338621518065893903826813049483686838338),
+  (7077897, 137671039937579706283369850862165311741680352266888815527431523644856717726231467421797328093250),
+  (36873, 2133970368381094903717699700309238540292968720681220095860902683865541029155116515694698605576258),
+  (102409, 2133970368381094903717699700319348838467177213028141034487834131547563117073238158208437816655938),
+  (73737, 2133970368381094903717699700309238646350879641871037389694240370983715994580321434391446131048514)]
+
+private def rayChunk20 : List RayRow := [
+  (139273, 2133970368381094903717699700319349262698820897498032885629666102215933381893971763111512583962690),
+  (81929, 2133970368381094903717699700319348626351355371516638419395715090724201976857663187709013228781634),
+  (147465, 2133970368381094903717699700309239282698345169009941152694266493692765787127898491245333470773314),
+  (45065, 2133970368381094903717699700319348520293444450037443801370858625801697414554654983707474001920066),
+  (110601, 2133970368381094903717699700309238858466701484250671977360915745220065925429361601037467002077250),
+  (585, 2135985064597651694543538931660086026611829574653082088738175062247676858938405229042722458896450),
+  (2396745, 137805615220703876283549787494809813845335775635913081932067200504659337147138100001481424963650),
+  (7115337, 138209342608670148928266540096833228559820818675732790453695781842991454068398866932253230958658),
+  (6656585, 150333780740177249056406143182526848250264421411911343803586521542483913016814785984589987907650),
+  (2986569, 150712275167123442018061493450757647366067618397628236062678278353053511847778967890452853884994),
+  (4792905, 137805746642254435473648639128774219711394105483380392944212756275477917375765186055745883408450),
+  (9511497, 138209868294872385688661946632364723947971479374595614755276921314613343369403354339423220205634),
+  (9052745, 150334306426379485458219937921611372025567216411444984156262025903975887422070547728198900189250),
+  (5382729, 150712406588674001566741956881821280997138538097265607783356451469166087131367148440588398954562),
+  (8995401, 150713195117977355273008619497210805133438157768792646023264401162511839827153113657937114499138),
+  (5325385, 150333517897076131751953275304917335584939334881263203301432250778357937396047194434976402704450),
+  (4866633, 138209079765569030548068836829882801055952135047030731087113718253555542940537004837685235353666),
+  (9585225, 137806535171557790614241748932560654907744084563658322779040184618785659873814467556286975248450),
+  (6599241, 150712669431775118871194824758452409434217428233922172831993486850533850763676635702403904112706),
+  (2929225, 150333386475525572203272811874179830029950480646288998742158667711759347454238297672916559530050),
+  (2470473, 138208948344018471357969985195592267113811146511385710476745770297086867894476833739186469144642),
+  (7189065, 137806009485355553853846342396703031443510765176617788879236652961513675755376895104882678237250),
+  (1609, 2135985064597651694543538931660086026611829574653082088746605026197182479891904182604583150028866),
+  (6592073, 150724509703387552302906961018816071719092098005604369609262521380341018052437274921454488782914)]
+
+private def rayChunk21 : List RayRow := [
+  (2922057, 150321546203913138771560675594228081494135677323415314823689405635428387082615969430179047278658),
+  (2463305, 138197108072406016388929250794416256025901941379922969783752004595345505980843394588395534813250),
+  (7181897, 137817849756968008822887076817467128782360066783898480936805272986300863813695019143075088042050),
+  (8988233, 150724653445344226335955848136272413805626247708260725513463877996109060576551420710044381218882),
+  (5318217, 150322059569709260689006046646899514411822435973102771277307660337381106999398804656878468204610),
+  (4859465, 138197621438202138642545545473906016122155401262171405978699389236246416943035162388605442459714),
+  (9578057, 137817993498924682519765040307493652342469553166462928834409025120190435450237273219469632866370),
+  (4802121, 137818732746603579633241702687031616762614906106352244225166014322677484095341791261765327390786),
+  (9520713, 138196882190523241529068883095591034397724860201064007834837664108647764971731650534236097873986),
+  (9061961, 150321320322030364920213078775857841401658699842305659116473221739593448985041732589963486431298),
+  (5391945, 150725392693023122104748816006091104120072947367711760117041568511643464942811810184764823177282),
+  (2405961, 137818219380807457379625408007236110992432743254408847210820679028476491384819386832491116759106),
+  (7124553, 138196738448566567832190919605258765163686670848804599117835961321458111586858759828777250064450),
+  (6665801, 150321176580073690887164191658707244989053809257485270658142389013455604554759909310994151901250),
+  (2995785, 150724879327227000187303444953725416876315447835860271109293837699320943119861297467685960157250),
+  (1161, 2135985064597651694543538931660086026611829574653082088738262791295398743175121495039983454011458),
+  (4756617, 137940059723358221528705267255570337451635874959599621351875187662496965896478603345483996348482),
+  (9475209, 138747120619287529908885042773152989232331810918833274841004194242527526203855126666825559457858),
+  (9016457, 150480447843338397592071695635987635718165030009286163894149947037701783598708504789443846619202),
+  (5346441, 151237830577234019708169923432422284762880508588960871608237885237023079287187953021925921931330),
+  (2434185, 138747644895112150912118412851257206837063884426497556521316863707001960234302408913898818781250),
+  (7152777, 137940191273124927605818849475625776127532563297242997736582141503929008647564426624560454451266),
+  (6694025, 151237962127000726142465774574924090619459012750879820251119565199130017654406288943989576450114),
+  (3024009, 150480972119163018238122796793600981903778407030903556104269824660078183667574705948432366321730)]
+
+private def rayChunk22 : List RayRow := [
+  (6636681, 150480184743804986512889695146914767726897579804836078092438484026940969969800105416437843640386),
+  (2966665, 151238749502358757867698876220957412296710183066224423736887249007291599670051267173190640091202),
+  (2507913, 137940978648482960763279383996447668476589937997764143477827837957790863789236355998784556646466),
+  (7226505, 138746857519754117754657878331088206987637354241237800750316730873139650073611184472247094493250),
+  (8959113, 151238225226534137221647775064321813991877476457204140746333595275942006552476821300072570961986),
+  (5289097, 150480053194038280078593844005390709751099746055514238669123027955860838553873524780244639694914),
+  (4830345, 138746725969987411677544296110055020430958216977962850797194066644157552619265684924138630168642),
+  (9548937, 137940454372658339760046013917365702991075415564468288229099458105766375055529397482679291101250),
+  (2185, 2135985064597651694543538931660086026611829574653082088746955942388069777471454753881433311428674),
+  (8951945, 151262287714004566453836955215513360382231214376884397315350418151967676232837268224773848186946),
+  (5281929, 150455990706567850846404663832715455859771899100876864245416225418283353666667142727470139195458),
+  (4823177, 138722663482516938675945384253341603968434791525700227926069112533835083219084601886067581403202),
+  (9541769, 137964516860128812761644925795562826954573020729907210312152120517676078196353600187568427778114),
+  (6629513, 150456504200580119649465422596805314948278962426167879424928081551495350866785001706445403734082),
+  (2959497, 151262430045583624731123148751478778824388666314946486880686242613885058620266721809091082207298),
+  (2500745, 137964659191707870701360852828181818785952349079606816652558874615358355398098903750402405187650),
+  (7219337, 138723176976529207816576409518942142929215039056458430557649367216289617539495361557625651216450),
+  (2443401, 138722436574904988719967171857682364412180322773927882482041784631204492489859573579454838095938),
+  (7161993, 137965399593332089797970090490052452303378945320134894102314808477000308589423622855299881386050),
+  (6703241, 151263170447207842480949677591285545347895140491833739228716868562407010857886275179238838648898),
+  (3033225, 150455763798955901899638893756387693424379497152510247411407878009030333715397353785582109737026),
+  (4765833, 137964886099319820657339065223534039973347062898895268809286228881226054306376144622952135147586),
+  (9484425, 138722294243325930780251244824145499211549359533746853480186705620202495325477551455831184261186),
+  (9025673, 150455621467376843622352700221340148351475349706862030957484400448785799430722430969375650627650)]
+
+private def rayChunk23 : List RayRow := [
+  (5355657, 151262656953195573677888918828113559628641381658956597160617359330867861760522946968374349021250),
+  (1289, 2135985064597651694543538931660086026611829574653082088746429568101739429520409832513480824459330),
+  (8951049, 151262657722492454998577959474567916362507119309603628192457490482567586245242798235927716565058),
+  (5281033, 150455620698079962301663659574885155270144084917311236924565398015375586495422566280380516143170),
+  (4822281, 138722293474029049458162861302386662088653649683756782599720903040857390996507833396388147236930),
+  (9540873, 137964886868616701979427448745293513443708298730279805922650294379641867770422368948417827704898),
+  (6628617, 150455764183604342559983414079614394530713220623655940677045164409927678010960387460155845382210),
+  (2958601, 151263170062559401820605157268057571546630362742880519961974588170749385565079285060985449615426),
+  (2499849, 137965399208683649136925898729173511002530234881185708337281978662961135758919009489099489284162),
+  (7218441, 138722436959553429381011363618562578407960085175666000713923888856045779490891495014748966621250),
+  (2442505, 138723176591880767155532217758061928933435276654720312324714514418787634636373597386426548752450),
+  (7161097, 137964659576356311362405044589060760086801059518556002416538955856736832326513674380697823350850),
+  (6702345, 151262430430232065391467669074706752625653444063899706146375774432881988010983869191439497302082),
+  (3032329, 150456503815931678989120902273578613841945238955022186158238046577937310669132125295966694150210),
+  (4764937, 137964516090831931439556542273803353484211784898522673197735306446599568830217533126197761282114),
+  (9483529, 138722664251813819998033767775100441091330501375690298805482166540519491645964477209605644488770),
+  (9024777, 150455991475864732167093704479170448941103163890427658277282479279032870699877164680560299741250),
+  (5354761, 151262286944707685133147914569059003648365476726237366282457538427607255846027574221315506704450),
+  (2313, 2135985064597651694543538931660086026611829574653082088738789165581730048595415524172644544024642),
+  (4757769, 137940453603361458437957630395606229520714179154329102732697836998692325305070370080117619822658),
+  (9476361, 138746726739284292999632679631813857553853926249198273294622313614844420661822599906485688471618),
+  (9017609, 150480053963335161399282884651845702832431010266310384319004474780612815202760586392143795458114),
+  (5347593, 151238224457237255900958734417867457258011738227802461331455908515584045781344166955423224696898),
+  (2435337, 138746857135105677093613686570207992991857590681990385752359515430980933030559889350273584468034)]
+
+private def rayChunk24 : List RayRow := [
+  (7153929, 137940979033131401424323575757326609777438647279204032476785556554512606577721595678305567248450),
+  (6695177, 151238749887007198528043396544185386097974959657668346237554418181631794920838883604764647624770),
+  (3025161, 150480184359156545852545174823688066620563855176181088060726086408726195632217698055184726495298),
+  (6637833, 150480972503811458898467317116827683010112131659558546137034970850955568845745171575007663493186),
+  (2967817, 151237961742352285482121254251696116818194236159435897751505144597452433244206730777737748942914),
+  (2509065, 137940190888476486944774657714746834826683854015803108738677171479869876699667245210361623875650),
+  (7227657, 138747645279760591573162604612137420832843647985744971520326827721823288117941762301194508832834),
+  (8960265, 151237831346530901028858964078876641496746246818362551024168320570043650898908665631897448222786),
+  (5290249, 150480447074041516271382654989532642636833765798490018245321248785612417790409501442866870882370),
+  (4831497, 138747119849990648586796659251394152109436101647597852344628695844503269001886269949800681181250),
+  (9550089, 137940060492655102850793650777329810921997111369738806849329557342233626487525689013367847653442),
+  (713, 2135985064597651694543538931660086026611829574653082088746341839054017305916381303085841560707138),
+  (6591177, 150724879711875440847647965276952436156381934876457845875207372597908357664278344502589536673858),
+  (2921161, 150321176195425250226819671335479589361521795077983932891676357119488049510806932553070603739202),
+  (2462409, 138196738063918127171146727844379505689105197419158180236090812904718410214150787410252215164994),
+  (7181001, 137818219765455898040669599768116006814479742665449732325990464650617249843647949215460602486850),
+  (8987337, 150725393462320003425437856652545142680205921448906909649131825451983467129721731790410145144898),
+  (5317321, 150321319552733483599524038129402530146594671483302983583804345094823513751931938239060306370626),
+  (4858569, 138196881421226360206980499573832515448561913341771170071610554418333537136009375225539498942530),
+  (9577161, 137818733515900460955330086208791408406708904928434014455768772710124174052635458337977458040898),
+  (4801225, 137817992729627801197676656785733860698375554344381158603279892446413397541897847105774323572802),
+  (9519817, 138197622207499019964633928995664535071318348121464243741400124640230296827711678659818862747714),
+  (9061065, 150322060339006142009695087293354825666886464332105446809450162695820694281462839970298469621826),
+  (5391049, 150724652676047345015266807489818375245493273627065575980847246769438710438595740066915880607810)]
+
+private def rayChunk25 : List RayRow := [
+  (2405065, 137817849372319568161842885056587232960313067372857595821109113077829757403820697722622423670850),
+  (7123657, 138197108457054457049973442555295515500483414809569388664970778725754859402505607969437391069250),
+  (6664905, 150321546588561579431905195917455737121667691502916652589629063243065594175523187150619416797250),
+  (2994889, 150724509318739111642562440695589052439025610965006794842822612195423255556974468849067733622850),
+  (1737, 2135985064597651694543538931660086026611829574653082088738438249390842511648552689465416113987650),
+  (2397897, 137806009100707113192802150635823135621463765186822255381029311730714202275511002784060676513858),
+  (7116489, 138208948728666912019014176956471526588392619362277480975453363105167854246147476219858988048450),
+  (6657737, 150333386860174012863617332197407485657482494247035688125587143997068187477153944492987591696450),
+  (2987721, 150712669047126678210850304435225390154150940614569949683042396343287721198222258729647811600450),
+  (4794057, 137806534402260909292153365410800863263650084584067255782362315014021061139876899932638925824066),
+  (9512649, 138209080534865911870157220351641320005115080748814272084265716726551861999615379598945915510850),
+  (9053897, 150333518666373013072642315951372646840003362082756582068026016205809963852513088238443663990850),
+  (5383881, 150713194348680473952319578850756766573305182530088199725099033004853928863599291504855873757250),
+  (8996553, 150712407357970882887430997528275319557271513335970054082048193913155303515215891439056949878850),
+  (5326537, 150334305657082604137530897275156060770503189209951605390194634762855166385899574770118949085250),
+  (4867785, 138209867525575504366573563110606204998808533672812073758651297127948329730619900423549850230850),
+  (9586377, 137805747411551316795737022650534011355488105462971459941417000166573821529997674524781243015234),
+  (6600393, 150712275551771882678406013773984666646134106016980459212155743146630946833528265708596256579650),
+  (2930377, 150333780355528808396061622859299192622732407811164654420684419543506378414194060009906265923650),
+  (2471625, 138209342224021708267222348335953969085239345824841019955514563321241773137023145296968022237250),
+  (7190217, 137805615605352316944593979255689709667382775625708615430800916021790116047298913167690736869442),
+  (17, 2135987033997667879089800747365152635492469522407675102453373030236565831240838876093822929994242),
+  (4456465, 141842889237199548552595197966535045144735167732046695135557175134545830756716755612795337179650),
+  (8650769, 166873987709973666760125940651684914764674648718473812385365978991112770327966613310618157974018)]
+
+private def rayChunk26 : List RayRow := [
+  (2621457, 166873988180099538677964362023303536804972073440604925777924685316044847275982303271184949576194),
+  (6815761, 141842889369301033223156760998167295397740302698399018533043604761662549090183873480678602441218),
+  (3145745, 141842890103629874484842786606938686580265442099380359071981150509810265792682868321910593159682),
+  (7340049, 166873987445770697416999210016961726428916919419926695993444752997822383122564023208663513563650),
+  (4980753, 166873987313669212745409341993628456496094305308141994019746727742724054562553680255951738765826),
+  (9175057, 141842889633504002565976060243619044860150538231816867103210848556896578618123953276515292021250),
+  (69649, 2133970368381094903717699700312608536840925197830594675563493369205485020823498368598226967200258),
+  (135185, 2133970368381094903717699700332828824656060728222918646117415324549458074943526294754758685098498),
+  (40977, 2133970368381094903717699700332829213535067438246735597022658969591964449925038683628479971328514),
+  (106513, 2133970368381094903717699700312608646112712206790103682167332946885698556942353922052648253522434),
+  (49169, 2133970368381094903717699700312609253535292936986574171044508047158714016208771503629408634143234),
+  (114705, 2133970368381094903717699700332828606112486708646557776176492259946052402406878409129395325239810),
+  (77841, 2133970368381094903717699700332828496840699698836454816646067183871294293647153055764248958861826),
+  (143377, 2133970368381094903717699700312608864656286226112163267212678903721663068586389314844962267857410),
+  (1105, 2135985064597651694543538931660086026611829574653082088740899979639591075214225073487321078696450),
+  (4527185, 141981542955511550272525281692442554604800166706537051443229841465197497541135150564096659163650),
+  (9245777, 142397504506748448838952523324691540018659141157603275181635113889366655172927720400570599082498),
+  (8787025, 167037491675761881272394991172858152662264546039745477008943580019881488384347450923181723355650),
+  (5117009, 167403751939437446226046838320547164706736122736994797534478131832455880200587720827262552508930),
+  (2663505, 167037973554780597056776897082344344949002660636325658862747153831351009613965490376840682408450),
+  (7382097, 167403887343459234605661562237547446831793361729316806240925733600950764561143611498478027934210),
+  (6923345, 141981678359533337598127389115611067516747690715037476906606284186048450702632128874699922344450),
+  (3253329, 142397986385767165677347045727436306718119788906720828053826047766248797879126056091090854349314),
+  (6866001, 142397233698704872449170796737382952775100354283636847520057237853291845512739253078960045033986)]
+
+private def rayChunk27 : List RayRow := [
+  (3195985, 141982431046595630826303638106909637750264028102622601939120022691552017661782451062675970984450),
+  (2737233, 167404640030521527094942368737280474143078392741679884992487629124273104100123832942188445567490),
+  (7455825, 167037220867718304567496090581366101347221949259430932630758913012563622873989457796074989685250),
+  (8729681, 167404158151502811310560462828080879256532997201940067863669549867533669713119124802950314592770),
+  (5059665, 167037085463696516187881366664652416622357429323949288649296805798798825356046898439280342338050),
+  (4600913, 142397098294683085123568689313927842462958367500692574556982490704939669471376989959026693900802),
+  (9319505, 141981949167576913987909115703878273650608917579061201567230784387168652075718830562825627765250),
+  (2129, 2135985064597651694543538931660086026611829574653082088757504695762460875323454061431563992828418),
+  (8722513, 167428220638973250616661406616619258095033689160483187508371977510365564463251416168152787192322),
+  (5052497, 167013022976226076881780422836305991534319060514941810734507909496865720986280548508662197520898),
+  (4593745, 142373035807212622195881541112885597197145411709653582831557745544589412418373052811627584424450),
+  (9312337, 142006011655047376915596263944728565165959516512490788229215957217888723011388366840041864038914),
+  (6858833, 142373553155479973279753627005437106204825779330129216736077588299574932281179296016454069127682),
+  (3188817, 142006111589820529995720807878031656820064883418214899771906315896258616684111256369833705605634),
+  (2730065, 167428320573746404727030940328413971910318414358936832706986157993096160216206175523629592349186),
+  (7448657, 167013540324493426935407518951056431080455574251775503783315588243353589047751633735047673154050),
+  (2672721, 167012765234573469254876159540401792690018757354398642061890401310395106042490744359394637646338),
+  (7391313, 167429095663666362407562299737786331591205612168411264266525675526564287918106456620845081168386),
+  (6932561, 142006886679740488326861795646160313661617967437504325027227780908209579163258237128413194357250),
+  (3262545, 142372778065560014948612639238590728072821238055400352925437242871785742426230385521334297954818),
+  (4536401, 142006369331473137242989709753263528304120699811166610734652458561345154088420527847751429523970),
+  (9254993, 142372678130786861868488095304942360068898971143814160994691404601536943541476029915707176258050),
+  (8796241, 167012665299800315144506625828952355224552636559170509275432399031648655356401230775326506879490),
+  (5126225, 167428578315399012353935203623381168394887702834803083629874174984060564923500617165868279925250)]
+
+private def rayChunk28 : List RayRow := [
+  (657, 2135985064597651694543538931660086026611829574653082088757826368937440285783781088248552027668994),
+  (2691729, 167921183815371241875027770049492220683517852300708342950830416152810058127700483095629809140226),
+  (7410321, 167151541554718558570823484758376571834109726791030245875340214640847186780298179353811578077698),
+  (6951569, 142902665293161314096418278982538997545960574586278305613093273720642874490522614560346832192002),
+  (3281553, 142107863923989157962468951431894582900765357940235785681201789129319633890209510871692382126594),
+  (4498065, 142107962522206113191479180360668094166138035924191993311356004384462611110711496324131550478850),
+  (9216657, 142903182773530149852548101088103708529958532086948716682952064548696911306105943370284625117698),
+  (8757905, 167152059035087393295987443484303014190729479202931929458634639920783161989612448067547511734786),
+  (5087889, 167921282413588198135003862359779316557175508132873519114971478532543832721661865813414200295938),
+  (8700561, 167922058634141451091216972433895500839736509691485408464755923593444696912785241129251298689538),
+  (5030545, 167151282814534140339774333409595663112695471192672429227256013382035055635912226676140375360002),
+  (4571793, 142902406552976896246340225435056383542976880691892268602846451390782085453432338785802708402690),
+  (9290385, 142108738742759366797687056014306585948595029624656859310394640007284866719946168003252784808450),
+  (6894225, 142108221262390531041557233907804216974143370612360308241213927830620399899449757024671101960706),
+  (3224209, 142902307954759941017329996505345214287150501196309920973370314787028678228017271164719650128386),
+  (2765457, 167151184216317184079798241100246225229490886608321354111215511230163586804228098958855457817090),
+  (7484049, 167921541153772616366053013708906716473569828527397825929562058541371027465748227416014838645250),
+  (1681, 2135985064597651694543538931660086026611829574653082088740990367143303910312667486394166674735618),
+  (6887057, 142120061534002953704605071087967661770870319234136142584709347626372200420439891407858387141122),
+  (3217041, 142890467683147518354282159286005596990897272721051989371759895532636362977714046382694419677698),
+  (2758289, 167139343944704718342093207638458082902020162189689105822436309635270380259513132878775986700802),
+  (7476881, 167933381425385082103758047209871031300566906845031125141977700229000382782074432821494292955650),
+  (8693393, 167933516961508355154909633738086808345484242829088459608819394933842949404278837629111910023682),
+  (5023377, 167139824487167236276081672146476149356508065736648153867674111746642655443943126343794215371266)]
+
+private def rayChunk29 : List RayRow := [
+  (4564625, 142890948225610037341562366684181291192250671975045535036559281512063314974506757510409075573250),
+  (9283217, 142120197070126225702464914724109884549760873549475241918569333946063396277529234838120032387586),
+  (4507281, 142120948626555223655574275829266746092361940176766904172783114610404687296434715041839127478786),
+  (9225873, 142890196669181039388453005579697010354196986393171116737672952098941015795687497523925203829250),
+  (8767121, 167139072930738239062482616310182492192335870633889849135951980081448269243624602686062286094850),
+  (5097105, 167934268517937352368508689573707884805106795253567863560449032477535929645254141761480380662274),
+  (2700945, 167933787975474834434520225066647781610199794241372439327955799750571052226460150138077146530306),
+  (7419537, 167138937394614966011331029782924678406999437184596138481854854761013100387056199720059663565314),
+  (6960785, 142890061133057767390593161942596824315726048650911903703137410646560523751481812220619008524802),
+  (3290769, 142120468084092704668294068430133088631428157495853244807308173498288439112525662041079921525250),
+  (785, 2135985064597651694543538931660086026611829574653082088741492815325710855133491901257139498324482),
+  (6886161, 142120467349763863406608042821361369633541989813303312619687541416369619467960135816085453738498),
+  (3216145, 142890061867386608652279187551367887682890159770324652593391870060937137511914275678088522174978),
+  (2757393, 167138938128943807272296181789266816598415620591738197738185375939806290657672133636063649403394),
+  (7475985, 167933787241145993173555073060306299049505669607158039015326456292919314190239523929038260343298),
+  (8692497, 167934268914241806383225288231764950496267868264077502772737441554243637749651764178204269548034),
+  (5022481, 167139072534433785047766017652126641346336256823735851617001886661378545817196358993453336564226),
+  (4563729, 142890196272876585375072143302612403216200885696930455893346626585981753488687133146417691955714),
+  (9282321, 142120949022859677668955138106350138385196580480066587263764135942146920712248745991771525288450),
+  (4506385, 142120196673821771689084052447026492256926233246175558828593208979135052503364033614133281755650),
+  (9224977, 142890948621914491354943228961265898330246772671286195881890503389836466923155951613862234624514),
+  (8766225, 167139824883471690290798270804532000202507679546802151387629101531526268512020199762348812079618),
+  (5096209, 167933516565203901140193035080029742654323169818578820397535882221949130941530044938333668315650),
+  (2700049, 167933382159713923364723199216212513861261031479245525455611940051466010459943888756478826320386)]
+
+private def rayChunk30 : List RayRow := [
+  (7418641, 167139343210375877081128055632115944710603978782547046567110684821291079630546028688717648040450),
+  (6959889, 142890466948818677092596133677234533623733161601639240482510332483073638858930412651170553205250),
+  (3289873, 142120062268331794966291096696739380768756486916686074773334876073104909706654247358798502105602),
+  (1809, 2135985064597651694543538931660086026611829574653082088757323920755033834204691089665081366286850),
+  (2692881, 167921541888101457627018165715248199034263954266507464064354008161008992277185562648330312618498),
+  (7411473, 167151183481988342818833089093904087038074704306074532677047596213356623308828874066128059765250),
+  (6952721, 142902307220431099755643970896574150919986391181792409905278461534638291242801516730526724264450),
+  (3282705, 142108221996719372303243259516575935972029539399805478250997166074525446319231992272942157533698),
+  (4499217, 142108738346454912784306193737223193655760388725064508188405228048439714797609246255146814673410),
+  (9217809, 142902406949281350259721087712140990680972980791840261416164386276638429253909812365136647950850),
+  (8759057, 167151283210838594354490932067651513958695084406533758715197716175001860555817579570575752565250),
+  (5089041, 167922058237836997076500373775838435148575436084683101221459123889634070301864727914353837478402),
+  (8701713, 167921282809892652149720461017836382248336581739675826357263381871541556174402381861370338742786),
+  (5031697, 167152058638782939281270844826247163344729865989070599969688040763003453911527098006170811765250),
+  (4572945, 142903182377225695839167238811019101391962431987000723868629233298027664347448472624009362805250),
+  (9291537, 142107962918510567204860042637751486458972676823784344432340519978494859874868420905296197849602),
+  (6895377, 142107863189660316700782925823122863902879189152790615670413654520601684312247278456480003789314),
+  (3225361, 142902666027490155358104304591310060913124684600795816680180230608220358317558371827598435291650),
+  (2766609, 167151542289047399831788636764718710025525909093277067308503233292841247117517407079597653365250),
+  (7485201, 167921183081042400614062618043150738122823726561598704815033570168359190158083150696373012402690),
+  (1233, 2135985064597651694543538931660086026611829574653082088757233533251320295511421667799455532327426),
+  (8721617, 167428578711703466368651802281437298848107017963566310346036729205130653113990210341690937975298),
+  (5051601, 167012664903495861129790027170895569140611264867270099260356450755941312016064957841816326513154),
+  (4592849, 142372677734482407855107233027858688168844630030507818498114709346209397164409677610388487152130)]
+
+private def rayChunk31 : List RayRow := [
+  (9311441, 142006369727777591256370572030347855834897099697400612173383110150719103434168570869872650101250),
+  (6857937, 142372777331231173686926613629819944312876828254596833232395244258409493429859271547078492824066),
+  (3187921, 142006887414069329588547821254932312266723836438663486412060873791128763571885112836621370663426),
+  (2729169, 167429096397995203668527451744127534544680035992619005173559345060630712993074761474497676059138),
+  (7447761, 167012764500244627993911007534059374891382873137249923399964206208016602810622489088004360512002),
+  (2671825, 167013541058822268196372670957398848879091458468924222444699458323450932655555101742221029286402),
+  (7390417, 167428319839417563466065788322072768956843990534729091799410163436748575517173083405760076456450),
+  (6931665, 142006110855491688734034782269259658214959014417055738386530897991058272651419593397408608297474),
+  (3261649, 142373553889808814541439652614207889964770189130932736428577261890670021653485622726492953256450),
+  (4535505, 142006011258742922902215401667644237635183116626256786789942980606233614041575536553703722459650),
+  (9254097, 142373036203517076209262403389969269097199752822959925327592115777635799171374617852729352528386),
+  (8795345, 167013023372530530896497021494362777618260432206842220749041532750291904702552034177955456885250),
+  (5125329, 167428220242668796601944807958563127641814374031719960791667098267014316648697035728113208140290),
+  (2257, 2135985064597651694543538931660086026611829574653082088741171142150730741078337865481371225563650),
+  (4528337, 141981948771272459974528253426793946119832518797722437950662738959779522315533478646420519133698),
+  (9246929, 142397098690987539136949551591011514363012709718894154875721792122252035434006033370061494952450),
+  (8788177, 167037085860000970202597965322709202706298802120744936486535360236490988281945862478506634650114),
+  (5118161, 167404157755198357295843864170024748803313683178072078969669601808448401108192222732843768488450),
+  (2664657, 167037221602047145828461242587708519145857832880286983261676717487837800409680804351731218653698),
+  (7383249, 167404639296192685833977216730939271189603968321179476054445568963102353328978619372801802510850),
+  (6924497, 141982430312266789564617612498137639145158158505170772523278539181528507556978666638733746512386),
+  (3254481, 142397234433033713710856822346153736535044763488147699182090845839563768812933458337481801998850),
+  (6867153, 142397985651438324415661020118665522958175379702209976392334764802256206307157434820669391118850),
+  (3197137, 141981679093862178859813414724383066121853560312489306322990092718351292535661497286742440550914)]
+
+private def rayChunk32 : List RayRow := [
+  (2738385, 167403888077788075866626714243888649785267786149817215179510118784400847060514409055964964725250),
+  (7456977, 167037972820451755795811745076001927150366777015469608232371674378356163806499727809284747174402),
+  (8730833, 167403752335741900240763436978603295159955436760862786429020404913820480533740206885469392347650),
+  (5060817, 167037491279457427257678392514801366578323173242949829172247350604468657186674070872055724777986),
+  (4602065, 142397504110443994825571661047607868118604798939401694863438137494333620938524260977636091765250),
+  (9320657, 141981543351816004285906143969526882135576565487875815060340211914865959029546086468602061529602),
+  (33, 2135987033997667879089800747365152635492469522407675102453373030236565831240838876107017069527170),
+  (4456481, 141842889610191975859256710310196831672290811567103527523490209398493575987508372230445048266882),
+  (8650785, 166873987336981239452107489762273329071999032402846418577277437094364549765671802053981865246850),
+  (2621473, 166873987434114684063623633426667614376020806410063339936941986063549001236633138236017617141890),
+  (6815777, 141842890115285887838175958867678117409251555969225885084104057830558632823618834772139515576450),
+  (3145761, 141842889357645019869823588737427864568754188828553492520920697440914182059247907056837959090306),
+  (7340065, 166873988191755552031339938613597648857868186450468281834427452250318229161913188270219125063810),
+  (4980769, 166873987686661640053427792883040042188769921623769387827835269639472275124848491538976310558850),
+  (9175073, 141842889260511575259314547899957258332594894396760034715277814292948833387332336685253859999874),
+  (69665, 2133970368381094903717699700312608845373029694995510950885148378118489729323655691346707184877698),
+  (135201, 2133970368381094903717699700332828516123956229935569113325626874456023414917291283053021117808770),
+  (40993, 2133970368381094903717699700332828596470858443075078103276748870880632569281065050209961073705090),
+  (106529, 2133970368381094903717699700312609263176921202522977804648309766187245413349394070103488808878210),
+  (49185, 2133970368381094903717699700312608636471083941253700048563531227857167159801731355604956357853314),
+  (114721, 2133970368381094903717699700332829223176695703818215269922402358657384283050852042574302501929090),
+  (77857, 2133970368381094903717699700332828805372804197123804349437855633964728953673388067492374805217410),
+  (143393, 2133970368381094903717699700312608556124181728947246991891023894808658360086231992122870329245826),
+  (1121, 2135985064597651694543538931660086026611829574653082088741155191414781314834308102122066953111682)]
+
+private def rayChunk33 : List RayRow := [
+  (8721505, 167428602210226386719536666484355793359288580338214019363712507045444063069042320548570159646850),
+  (5051489, 167012641404972940778905162967938199584262969918511102071317572727904401401180837833420271257730),
+  (4592737, 142372654235959487481154413547193607850623516404795188313370102415798386015243871460679391643778),
+  (9311329, 142006393226300511630323391511051811198284907734493776480640449757655726241707749452133951867010),
+  (6857825, 142372790012973702115114206496497445114615743880399793098094214814816111922884880790187984554114),
+  (3187809, 142006874732326801160360228388233831281879040079175440347924215702807964688763426813937132767362),
+  (2729057, 167429083716252675197596294686331360041661951872195750231601834398592451867249523464182958655618),
+  (7447649, 167012777181987156464842164591876529577506767278063043857639242749573404284434599523651666053250),
+  (2671713, 167013528377079739725441513899581694192967564328111101954867738108816169827515859951796565313666),
+  (7390305, 167428332521160091936996945379868943459862074655152346709210990425708875288771190061297635428482),
+  (6931553, 142006123537234217162222375135958139199803810776543784418510872406301110180314148065315687762050),
+  (3261537, 142373541208066286113252059747530389163031273505129776530721607661185441806232882128606303094914),
+  (4535393, 142005987760220002528262582186940282271795308589163622450528957326219029879809226616665262262402),
+  (9253985, 142373059702039996583215222870634349415420866448672555480180039034968848966313292647661289605250),
+  (8795233, 167013046871053451247381885697320147174608727155601217905923727105250853963209022831574353709186),
+  (5125217, 167428196744145876251059943755644633130632811657072251741834636753622945339417794166456828037250),
+  (2145, 2135985064597651694543538931660086026611829574653082088757249483987269707248341595809597987358850),
+  (4528225, 141981925272749539600575433946089990756444691679263896651136899270321901854382277385292244715650),
+  (9246817, 142397122189510459510902371071676594681233804263241408068197898970142048929559816840903617808514),
+  (8788065, 167037109358523890553482829525666572262647077988138556683305738182006901243217959808035717253250),
+  (5118049, 167404134256675436944958999967106254292132101722058992959725323885613993499528089847097574164610),
+  (2664545, 167037208920304617357530085529891364459733903382826252494798283793161125761931387744578175109250),
+  (7383137, 167404651977935214304908373788735445692622017084955120687199682472020741280866551211610781911170),
+  (6924385, 141982442994009317992805205364836120130002919508011208278211800116729433266163046489912246405250)]
+
+private def rayChunk34 : List RayRow := [
+  (3254369, 142397221751291185282669229479476235733305812505697129007188478130037277145970542922866572265602),
+  (6867041, 142397998333180852843848612985343023759914330684660546599393816184860630314127810891738144442498),
+  (3197025, 141981666412119650431625821857684585137008799309648870600213515456228299166484578092017464248450),
+  (2738273, 167403875396045547395695557186092475282249737386041570578912688948560391448633937873609508915330),
+  (7456865, 167037985502194284266742902133819081836490706512930339031406791746110770794256605072891314309250),
+  (8730721, 167403775834264820591648301181521789671137018216875872471121366509732820482411800427669110261890),
+  (5060705, 167037467780934506906793528311843997021974897375556209007633656332030676565409434198980165765250),
+  (4601953, 142397480611921074451618841566942787800383704395054441703118714319521539782977938163247492499586),
+  (9320545, 141981566850338924659858963450230837498964392606334356392022735277401511830704748386183859538050),
+  (673, 2135985064597651694543538931660086026611829574653082088757315945387059110202343831460363727093890),
+  (6886049, 142120444224233370341012908866516322781453726305265914581331840452245710117193387210013306601602),
+  (3216033, 142890084992917101717874321506193805544499599053552980720783278024264185112565822456364368216194),
+  (2757281, 167138961254474300316858768284989976391144345446362875369913629704233649382163652734148526817410),
+  (7475873, 167933764115615500128992486564602268247255838568204394506128368900491603298903520368909940244610),
+  (8692385, 167934280477007052931797265803543235959690824369909016962518663625049923405240022463100957573250),
+  (5022369, 167139060971668538499194040080386613863871001360668949705293043827077902076435221468771810099330),
+  (4563617, 142890184710111338868565260649077891871497059091070854972964031789029507087772379678457901170818),
+  (9282209, 142120960585624924175462020759846391748942671647730594395230195124234433759028132024160773816450),
+  (4506273, 142120185111056525182577169793530238893180142078511551728773409919744049594288507988192490766466),
+  (9224865, 142890960184679737861450111614800409674950599277145796833919358309485223461774565488270482948226),
+  (8766113, 167139836446236936839370248376272027684972935009869053330984204488523422390485197693478796083330),
+  (5096097, 167933505002438654591621057508251457190900213712747306239400920273839355423645647059885437829250),
+  (2699937, 167933405285244416409285785711916544663510862518199169996456287566590231488983752723055603957890),
+  (7418529, 167139320084845384036565469136392784917875253927922368967028691179560231043758369997081228165250)]
+
+private def rayChunk35 : List RayRow := [
+  (6959777, 142890443823288184027000999722408615762123722318410912386765184642443101395982726279343164702850),
+  (3289761, 142120085393862288031886230651584427620844750424723472843336837159925329195124856371319106781314),
+  (1697, 2135985064597651694543538931660086026611829574653082088741500790693685550121619488737145223659650),
+  (2692769, 167921565013631950671580752210952229836513820100892090147688772116341557058118191932378389430402),
+  (7411361, 167151160356457849774270502598180927245346014246880836619456019011834118473933980691962939064450),
+  (6952609, 142902284094900606690048836941748233058376986693995063352023730134216097531746595676170634936450),
+  (3282593, 142108245122249865368838393471420982824117837703273857863489543601554209559595366602934061383810),
+  (4499105, 142108726783689666277799311083726940292014280159685010269870830554476116879252205753919504400514),
+  (9217697, 142902418512046596766227970365675502025676789999984371549478642761714590783246911364258376990850),
+  (8758945, 167151294773603840903062909639391541441160322471885169839838220697426419425001062626419217285250),
+  (5088929, 167922046675071750527928396204060149685152462581136096244609563506951699774698815160619087708290),
+  (8701601, 167921294372657898698292438589614667711759555243222831302466682131527358535425092759232803258498),
+  (5031585, 167152047076017692732698867254507135862264627923719188813401276117882326876200413094455061790850),
+  (4572833, 142903170814460449332660356157484590047258622778856613703668716690254934651968171769015348510850),
+  (9291425, 142107974481275813711366925291247739822718785389163842319228657349761889627082259550651222868098),
+  (6895265, 142107840064129823635187791868277817050790890849322236026275016870876352905740702270615814684802),
+  (3225249, 142902689153020648423699438546135978774734089088593163201788701885945983862470091026082239365250),
+  (2766497, 167151565414577892876351223260441869818254599152470763334448550371667183786269098597890488811650),
+  (7485089, 167921159955511907569500031547446707320573860727214078700052546090330057211007319556452650336386),
+  (801, 2135985064597651694543538931660086026611829574653082088740982391775329215324539898940549228466306),
+  (2691873, 167921159197871039601783726360516962087574446735073095796173164295035863726071378949492002852994),
+  (7410465, 167151566172218760844067528447372193548949945241139664225540100949911446151893258059332857172098),
+  (6951713, 142902689910661516392051808676385942366383489041030319652224903848528561073664644505434113249410),
+  (3281697, 142107839306488955666835421738027274961445556520414607350344498054170028588193400319364575596674)]
+
+private def rayChunk36 : List RayRow := [
+  (4498209, 142107974830956214311309087701486686456577441816370168481269165760198583660391712934904987717762),
+  (9216801, 142903170464780048732718193747244390001725444865375954249284434889602143484925554062886736826498),
+  (8758049, 167152046726337292131378564133741049451330999972073975647103582984496520267606848311397072310402),
+  (5088033, 167921294722338299299612741710382007534367705733423556637284654088357002645184906946163704402050),
+  (8700705, 167922046325391349926608093083292809862544312090935370908754793713409386070779821380496196178050),
+  (5030689, 167151295123284241504383212760157627852093950423530383005099115994099556439435447816285216379010),
+  (4571937, 142902418861726997366170132775915702071209967913465031002826126725654712356130349477194998288514),
+  (9290529, 142108726434009265677857148673487993658155623732478684106793524307326753251783572776473749164162),
+  (6894369, 142108245879890733337190763601671524913463172032181486538383264581547864282983488960993310085250),
+  (3224353, 142902283337259738721696466811498269466727586741557906900550730334920850726392862603626770665602),
+  (2765601, 167151159598816981806554197411250603514650668158211935727327670596877186514150641637328580317314),
+  (7484193, 167921565771272818639297057397881975069513234093033073050531356074923080948894952946147046527106),
+  (1825, 2135985064597651694543538931660086026611829574653082088757834344305415009786128346479657945927810),
+  (6887201, 142120086151503156000238600781834969710190083613659824401163079777757048780703998329751737733250),
+  (3217185, 142890443065647316058648629592158652170474321226002478818224706480985919452820012807172682682498),
+  (2758433, 167139319327204516068849163949462461187179906699282190957832864402441363946166050542820251668610),
+  (7477025, 167933406042885284377002090898846289896510275370368875782231393163009820241951533337197643305090),
+  (8693537, 167933504652758253990300754387484117368292063748687170343707998870335815878466480229843783127170),
+  (5023521, 167139836795917337440690551497038114095906563487654855936406948175235333563659409833426032005250),
+  (4564769, 142890960534360138461392274025040609720483777716767045727428690663464119193397830551288341074050),
+  (9283361, 142120184761376124582635007383291292259321486177445815005857952062633460125559701960827972358274),
+  (4507425, 142120960935305324775404183170085338382801327548796331119182450818056822395325968090113729892482),
+  (9226017, 142890184360430938268623098238837691825963880651449606080491497271762410523718144654028480712834),
+  (8767265, 167139060621988137897873736959620527452937372882883147100907097977077790070830039367413011845250)]
+
+private def rayChunk37 : List RayRow := [
+  (5097249, 167934280826687453533117568924310575782298974333969152859248382865265262117988219331731049943170),
+  (2701089, 167933763357974632161276181377672523014256425716034688721390061140783813713504769793356338565250),
+  (7419681, 167138962012115168284575073471920300121839692675003053380146254318064315647325002226997940981890),
+  (6960929, 142890085750557969686226691636443769136149000145961414290360554022433166223297565967123287904386),
+  (3290913, 142120443466592502372660538736265780692108393116329563024542395671125789699183275290169113317506),
+  (1249, 2135985064597651694543538931660086026611829574653082088757488745026511463586534133447809816862850),
+  (4527329, 141981567200019325259801125860470700087508275824941808194598874732019380006497020793423732940930),
+  (9245921, 142397480262240673851676679156703503709535753272974907889270063563049922758418139480104989368450),
+  (8787169, 167037467431254106305473225191076994656356040966398003645086325317459168788328497912843862548610),
+  (5117153, 167403776183945221192968604302288213539059940249563605609689700585376763423684243111521697669250),
+  (2663649, 167037984744553416299026596946888420648806065729388230488507098821831585437382100312560207667330),
+  (7382241, 167403876153686415363411862373021883058259856683309345830983928397819661942319533181681418117250),
+  (6923489, 141981667169760518399978191987935464683343427719599019248414675215192759816710757944063301263490),
+  (3253473, 142397997575539984875496242855093397625254224813265910121228255164536189435612135313180868485250),
+  (6866145, 142397222508932053251021599609725861867965918377091765485832561228845230700871293777847507230850),
+  (3196129, 141982442236368450024452835234585240583668291098061059630489162436248485292321941914290068398210),
+  (2737377, 167404651220294346337192068601806037916611897787687345435606965101244983463566031179962531717250),
+  (7455969, 167037209677945485325246390716822025647418544166368361038176498795923823795190967781332940759170),
+  (8729825, 167404133906995036343638696846339830424209179689371259821635511888453563234640722439668645765250),
+  (5059809, 167037109708204291154803132646433574628265934397296762046331591275061921696683971370595679477890),
+  (4601057, 142397122539190860110844533481915878772081755385320941882525071805097178630504690800469779947650),
+  (9319649, 141981924923069139000633271535850128167900808460656444849039281894187546354975080254476030320770),
+  (2273, 2135985064597651694543538931660086026611829574653082088740915930375540501458254836873013630214274),
+  (8722657, 167428196394465475649739640634878209262709888484413241485162026479105775841611538656245915459714)]
+
+private def rayChunk38 : List RayRow := [
+  (5052641, 167013047220733851848702188818087149540227582424788146150366781920949135183756146291352331755650),
+  (4593889, 142373060051720397183157385280873633506268816430780812175924413592567239434339278504445467566210),
+  (9312481, 142005987410539601928320419776700419683251424230584893529848541672727935147483141383067063689346),
+  (6858977, 142373541965707154081604429877780015297691379902665002448012219234837365424763552230513108459650),
+  (3188961, 142006122779593349193870005005707259653469182892734225209434763200664132270102962736619380154498),
+  (2730209, 167428331763519223969280640192939535683851955884025160896264801529777087535100589276575255634050),
+  (7448801, 167013529134720607693157819086512355380652205637793799936892481586422837924405359235477201363074),
+  (2672865, 167012776424346288497125859404945868389822125968380345875135977193485109435438569741864384209026),
+  (7391457, 167429084473893543165312599873260767817672070643322936044069501216042612868813593750798692655234),
+  (6932705, 142006875489967669128712598518484710828213667962984999556521802829963315846868081644526794580098),
+  (3262689, 142372789255332834146761836366247818979955637482864567180325081162682561552247680190174533394562),
+  (4536545, 142006393575980912230265553921291673786828792093072505400842343332665194221927304187625504645250),
+  (9255137, 142372653886279086881212251136954323759775566422686931617147205779718368795111355105788567888002),
+  (8796385, 167012641055292540177584859847171197218644114649324173826395995833724493428527183875535647416450),
+  (5126369, 167428602559906787320856969605122217227211503510873029619906595241479605814742045560674426429570),
+  (25, 2135987033997667879089800747365152635492469522407675102453373030236565831240838876098220976505090),
+  (2359321, 137671039925923692930004875354259869994761739042029916982023721613964589554049312079742790271234),
+  (6553625, 150186588603550611907344922673624573854616854012221208524556493742195514648511509130303967854850),
+  (4718617, 137671040427132267124698822194193865112262107710962554434559208942326100802043898128417855373570),
+  (8912921, 150186588743422772148053262322538654302942706045666173913394030117719918365090671663420687778050),
+  (5242905, 150186589466095600055367209596480924670686752646365152352902108013756404096361745346399821627650),
+  (9437209, 137671039704459439216070340704056476803308087769710844619275483027014154594264548328869113889026),
+  (2883609, 150186588964887025861001896310595709038488877312570697744310532690213757953327128878271107694850),
+  (7077913, 137671039564587278975690634609191175840284729071404062074381858656308615982645355376298745135362)]
+
+private def rayChunk39 : List RayRow := [
+  (36889, 2133970368381094903717699700309238848825073218687961314285157773663868201299845940229371257159938),
+  (102425, 2133970368381094903717699700319348529935072715582616444798645762339450920691575248292892683272450),
+  (73753, 2133970368381094903717699700309239263415088637884519826542750550580370338868867169622545741644034),
+  (139289, 2133970368381094903717699700319348645634611902606983706251289363799708989131503716873252741579010),
+  (81945, 2133970368381094903717699700319349243415564366407687598774091829140426369620131233960467210699010),
+  (147481, 2133970368381094903717699700309238665634136172996458715845756314096111442839352756027427999711490),
+  (45081, 2133970368381094903717699700319348828825548947482968391060046995009809610936317893636213274837250),
+  (110617, 2133970368381094903717699700309238549934596986243930758936660655421738753284632176515988490027266),
+  (601, 2135985064597651694543538931660086026611829574653082088738430274022867794899760348941876453247234),
+  (6591065, 150724891274640687364671121660019197545047242278663729747517511346009391700273909791071255202050),
+  (2921049, 150321164632660003709796514952393698982377611257822506699727520310813682792576116549656093198594),
+  (2462297, 138196726501152880633091024002190857241080299170393103548478821897144354619759943726646735997186),
+  (7180889, 137818231328221144578725303610323784252983482536739369727458216970414482339074259549886148053250),
+  (8987225, 150725416587850496459484169418678665457536536253318677401662703216098634998599647806515780323586),
+  (5317209, 150321296427202990565477725363230749388306303842980131207819203279819253311514573388499933792514),
+  (4858457, 138196858295695867130869091889455218552512116844241016704299164565980879355745626318257390684418),
+  (9577049, 137818756641430954031441493893206963283716384671013289266614813362958114530322246606590532716802),
+  (4801113, 137817969604097308121565249101318305821368074601801883776610721731280435030969150549231033977090),
+  (9519705, 138197645333029513040745336680041831967368144618994397092888384430283932574733519279170756086018),
+  (9060953, 150322083464536635043741400059526606425174831972428299169612174448525932688638296532928627280130),
+  (5390937, 150724629550516851981220494723684852468162658822653808212493238943024520536475915762880030509314),
+  (2404953, 137817837809554321623787181214379455521809327501567958403818230695733502875152479100266663184642),
+  (7123545, 138197120019819703588029146397484163948508313058334465336759639671029892963654543365112655317250),
+  (6664793, 150321558151326825948928352300541627500811875323078078765754769989440938860512094866103712418050)]
+
+private def rayChunk40 : List RayRow := [
+  (2994777, 150724497755973865125539284312522291050360303562800910954689343385023199487736995272655800174850),
+  (1625, 2135985064597651694543538931660086026611829574653082088746349814421992008158063808247025264494850),
+  (2397785, 137805997537941866654746446793615358182960007917817127192493221099040899415616873343153026107650),
+  (7116377, 138208960291432158557069880798660175036417500213327066875997015800865839476070500796982362376450),
+  (6657625, 150333398422939259380640488580493376036626660669481623530467642493866483830916941389919997397250),
+  (2987609, 150712657484361431693827148052158628765485615814648575023663919283310616797758874334683988232450),
+  (4793945, 137806511276730416216041957726385308386642570046056999397379597798282223251263979853038223624450),
+  (9512537, 138209103660396404946268628036018616901164842450913443877440430015999622368952996695240396245250),
+  (9053785, 150333541791903506106688628717544427598291694927648452869874481457909326882004321278016409045250),
+  (5383769, 150713171223149980918273266084623243795974532930245450398431478677833863583795243677762611054850),
+  (8996441, 150712430483501375921477310294408842334602162935812803424538878302474361814042176829368513595650),
+  (5326425, 150334282531552111103484584508984280012214856365059734604169299573054796375430579293764505045250),
+  (4867673, 138209844400045011290462155426228908102758771970712901981299713900799562380304520890473670510850),
+  (9586265, 137805770537081809871848430334949566232495620000981716342222847444611652437632832167600246229250),
+  (6600281, 150712287114537129195429170157051428034799430816901833887357350268907044253013887666778380962050),
+  (2930265, 150333768792763561879038466476213302243588241388718719031627051109007075079453300676192161237250),
+  (2471513, 138209330661256461729166644493765320637214464973791434070794040687842780926122358283062948923650),
+  (7190105, 137805627168117563482649683097897487105886532894713743635160136715762411926215280171816688290050),
+  (1177, 2135985064597651694543538931660086026611829574653082088738773214845780615097830843118968153587970),
+  (8950937, 151262668912265274208600368877565060514368598403767008050539550222125160731060779504767202771202),
+  (5280921, 150455609508307143091641250171928120291867346699506252204332304542453486569294466274196455964930),
+  (4822169, 138722282284256230227786373713142530459992619860115849203330345054034291828114385445136158441730),
+  (9540761, 137964898058389521209803936334497535898784660635724079709240149743093855074730978127385062818050),
+  (6628505, 150455739939096567604934860373154777843261878333453659648562373647155574982912615462418797576450)]
+
+private def rayChunk41 : List RayRow := [
+  (2958489, 151263194307067176775653710974498676307811824628609695519839284019983893386608357235548496609538),
+  (2499737, 137965423453191424136074955172501600556380665953432373453504412104388827847378612377292047401218),
+  (7218329, 138722412715045654381862307175253000780379500834894716933690901860998264729941015630851930079490),
+  (2442393, 138723200836388542154681274201371506561015860995491596089634794901917520552166097981298243551490),
+  (7160985, 137964635331848536363255988145732670532950628446309337285003815903391511392896092703479923491074),
+  (6702233, 151262406185724290436419115368265647864471982178170530573198372071729851344296818227851108565250),
+  (3032217, 150456528060439453944169455980038230529396581245224467171408130828791784852021918504678400213250),
+  (4764825, 137964504901059112209180054684599331029135422993078399395832744571229952680750945158205184426242),
+  (9483417, 138722675441586639228410255364344572719991531199331232186560018015424961969199946371832291541250),
+  (9024665, 150456002665637551377116113882127483919379902108232642982202866240037341780847285897719018176770),
+  (5354649, 151262275754934865923125505166061859496503997632073986409062772176132052515051614163450678755586),
+  (2201, 2135985064597651694543538931660086026611829574653082088746445518837688834003774842829251161506050),
+  (4757657, 137940442413588639207581142806402207065637853727965696725444819968790119179502590197455009235202),
+  (9476249, 138746737929057112230009167221057989182514992551920074470349709935217301008956877154042301792514),
+  (9017497, 150480065153107980609305294054802737810707784963196236818574406587084696307629515694632480162050),
+  (5347481, 151238213267464436690936325014870313106150295612719949252710687109576252474267014982888363016450),
+  (2435225, 138746881379613452092762743013517570619438158186262807480590884704367338682943888625850669744386),
+  (7153817, 137940954788623626425174519313998520223588199370458505308561505391423805380695512681793057865986),
+  (6695065, 151238725642499423572994842837744281336793480935440308627688104610736177990743331321881649365250),
+  (3025049, 150480208603664320807593728530147683308015180629884507037207259449837189551698989944601823035650),
+  (6637721, 150480948259303683943418763410368066322660806205855127175866504321762145742982516998803801915650),
+  (2967705, 151237985986860060437169807958137221579375714881663935376684164680265620991020920373833982165250),
+  (2508953, 137940215132984261943923714158074924380534301924548635922213929154876248713411965520087368220930),
+  (7227545, 138747621035252816574013548168827843205263080481472549807408164960354453282276400338830658519298)]
+
+private def rayChunk42 : List RayRow := [
+  (8960153, 151237842536303720238881373481873785648607689433445063118226248487969015022704454917645544866050),
+  (5290137, 150480435884268697061360245586575607658556991101604165761064023491058107502259209453591421141250),
+  (4831385, 138747108660217829356420171662150020480775035344876051184214006036047959471470630015457302823170),
+  (9549977, 137940071682427922081170138366533833377073436796102212871895280884053403429812106209243693203714),
+  (1305, 2135985064597651694543538931660086026611829574653082088746939991652120372988089743578857113915650),
+  (4756761, 137940072405100749989798619856671520576503689181384478036170597855926336637120120471781154230530),
+  (9475353, 138747107937545001447791690172012931062297247847654896717921871177297000263219944678897280880898),
+  (9016601, 150480435161595869154046298312633038400336712600553241060649185739094470510560391176897648136450),
+  (5346585, 151237843258976548146195320755815757125875504133792095296827566528078349493547784006910039560450),
+  (2434329, 138747621396589230528327788913897135140692555340159515412538737216700861867509671386998397997314),
+  (7152921, 137940214771647847989609473413006828007009756841983891712060775495910710155837323161367017427202),
+  (6694169, 151237985625523646483512834321165488614551227780610553634622133205961536181892684288258325614850),
+  (3024153, 150480948620640097897075737047338603725580365705500723873312550743494547543485520409162425045250),
+  (6636825, 150480208242327906853936754893177145905095621130238910340750158656967865719825788033455104725250),
+  (2966809, 151238726003835837526651816474716014301617968036493690370739081713903340768501368906669210734850),
+  (2508057, 137940955149960040379488760059066616597112744453023249519703604679252421906899956539725313478914),
+  (7226649, 138746881018277038138448502268448278684008683327575841876449258076884008066340419076894835085570),
+  (8959257, 151238212544791608783622377740928341628882480912372917075098314698329995972053487392835773141250),
+  (5289241, 150480065875780808516619241328745307068928063464247161519978189967911411267958135470538157986050),
+  (4830489, 138746738651729940138637648711195078600992780049141228937630790422831338185837363989814228553986),
+  (9549081, 137940441690915811298952661316264519866207601342683431562158448625780263940824377434129453027586),
+  (2329, 2135985064597651694543538931660086026611829574653082088738278742031348176672706176106853983981826),
+  (8952089, 151262275032262038015811557892119888019236183475405563317557339707792576373869637181740142432514),
+  (5282073, 150456003388310379284430061156070053177600181152962176769713589563770837102207456281966749552898)]
+
+private def rayChunk43 : List RayRow := [
+  (4823321, 138722676164259467137038736854481662138469319240230995739948038445945779507111983815946271854850),
+  (9541913, 137964504178386284300551573194461643829705171151474743318653313171126877803104283003221681770754),
+  (6629657, 150456527699103039990512482343067693126477022832936088648153855550599999151596045339714832699650),
+  (2959641, 151262406547060704390076089005237380829296470366581130489452174689574552253502184558821820731650),
+  (2500889, 137964635693184950317570228890800766906475174616231299669348740705897666050547865307595329900802),
+  (7219481, 138723200475052128200367033456302214625586387224161848658695993789111728067009957178525559689474),
+  (2443545, 138722413076382068336176547920322292715808974606224464363640757344939180364847822409396274729218),
+  (7162137, 137965423091855010181760714427433504182856119783510411068170541673017796339477505748948301779202),
+  (6703385, 151263193945730762821996737337526943342987336440199095602596535773274315627153656880349445230850),
+  (3033369, 150455740300432981558591834010125315246181436745742038170827703296482483833089154603154025877762),
+  (4765977, 137964898781062349118432417824635223098214912477327735785430635514332053102128306258140226261250),
+  (9484569, 138722281561583402319157892223005441041514831819216085648953378994648597439953013976793838915842),
+  (9025817, 150455608785634315184327302897985551033647067654776718415832635589855114397684961865720385376514),
+  (5355801, 151262669634938102115914316151507031991636412560435431141056037061599760021993422462249399881986),
+  (729, 2135985064597651694543538931660086026611829574653082088746597050829207777650221677456593585774850),
+  (2396889, 137805627529453977436963923842966480150839775309370153891546354322763603004990869798211821838594),
+  (7115481, 138209330299920047774852403748696925373213687447196134511896532379532024862090034502569992200450),
+  (6656729, 150333768431427147925381492839241868169239986188017283550719015897845911022052904794472751112450),
+  (2986713, 150712287475873543149086143794022264328195222216899376845957392953782366805244731280993250517250),
+  (4793049, 137805771259754637780476911825087552322402104830294536854748046251398264167084464771835050926338),
+  (9511641, 138209843677372183381833673936092117574757216917522302863257460876962281694197453895610992238850),
+  (9052889, 150334281808879283196170637235041411863518345963656863642105992743516699647689857733139223355650),
+  (5382873, 150712431206174203828791257568350514921393745735807889341491727265009236548843602634701499605250),
+  (8995545, 150713170500477153010959318810681571209182950130250364481973102529730527833309556291566267605250)]
+
+private def rayChunk44 : List RayRow := [
+  (5325529, 150333542514576334014002575991487295746988205329051323832432261101878962594060781257778333294850),
+  (4866777, 138209104383069232854897109526155407429166397504104042995977155854268442039375802109239717077250),
+  (9585369, 137806510554057588307413476236247322296736085216744178885348871805927150506128085667940061487362),
+  (6599385, 150712657123025017740170174415187792472089824414651032065558349412866833229843769139605761237250),
+  (2929369, 150333398784275673334297462217464810110974915870183059011870150519459186872633075690776050082050),
+  (2470617, 138208960652768572511384121543728570300418277739922366435388996923608134524418562996611961659650),
+  (7189209, 137805997176605452700432206048546365138006765503160716936601476306471247321157022135894535119106),
+  (1753, 2135985064597651694543538931660086026611829574653082088738183037615651575687197569579456259170562),
+  (6592217, 150724497394637451171882310675551454756964512706481977083185186271918184985572359875651233390850),
+  (2922201, 150321558512663239902585325937513061575160131067458123333758690772372410967978698965033425314050),
+  (2463449, 138197120381156117542343387142552559212509091128608373982753033551110957077753075362815914811650),
+  (7182041, 137817837448217907669472940469310462476856085630590157234527898660502619846443097691081832407298),
+  (8988377, 150724628827844024073906547449743179881371077110015940469732161124030711622156476312598444515586),
+  (5318361, 150322084187209462951055347333469474573871343461188388305867252421605095236861004448605308985602),
+  (4859609, 138197646055702340949373818170178622495369700759542214385122408597662279081322572629084834373890),
+  (9578201, 137817968881424480212936767611180319731461590859846281438277294068034889121999504300047629295874),
+  (4802265, 137818757364103781940069975383344949373622868412968891604453768211771222014166334130933549244674),
+  (9520857, 138196857573023039222240610399318428024510560703693199411570667584170094424031014243502924243202),
+  (9062105, 150321295704530162658163778089287881239609792354220042071069652492307652338166306747982863933698),
+  (5392089, 150725417310523324366798116692620338044328117965956545143929308220660005487793528531956978163970),
+  (2406105, 137818231689557558533039544355392777297936724407717170896254076191212926942658082234230590677250),
+  (7124697, 138196726139816466678776783257122461977079521100119194901990955202630852080535853004103088349442),
+  (6665945, 150321164271323589756139541315422264908029355513442462131229126713449772259983953725885992149250),
+  (2995929, 150724891635977101318328095296990033838443033134982663618527195644681967777312986463235433832706)]
+
+private def rayChunks : List (List RayRow) := [
+  rayChunk0, rayChunk1, rayChunk2, rayChunk3, rayChunk4, rayChunk5, rayChunk6, rayChunk7, rayChunk8, rayChunk9, rayChunk10, rayChunk11, rayChunk12, rayChunk13, rayChunk14, rayChunk15, rayChunk16, rayChunk17, rayChunk18, rayChunk19, rayChunk20, rayChunk21, rayChunk22, rayChunk23, rayChunk24, rayChunk25, rayChunk26, rayChunk27, rayChunk28, rayChunk29, rayChunk30, rayChunk31, rayChunk32, rayChunk33, rayChunk34, rayChunk35, rayChunk36, rayChunk37, rayChunk38, rayChunk39, rayChunk40, rayChunk41, rayChunk42, rayChunk43, rayChunk44]
+
+private def rayTable := rayChunks.flatten
+
+private def measurements0 : List Measurement_B2 :=
+  [⟨0, 4, 0, 0, 1, 13752931649954918985178204031534466069569495330284439003496538040439801⟩,
+   ⟨0, 4, 2, 0, 1, 1809665543347963476259536642230418728653093386875117400034192957532308509704⟩]
+
+private def measurements1 : List Measurement_B2 :=
+  [⟨0, 9, 0, 0, 1, 901298268659631866876629641041498219567140274144731140654892400846150308864⟩,
+   ⟨0, 9, 2, 0, 1, 27613304793191948153449721985018160981286068784295033553349328631501825⟩]
+
+private def measurements2 : List Measurement_B2 :=
+  [⟨0, 13, 0, 0, 1, 27612883463683866096060139438470528935941344872824896542508342714044417⟩,
+   ⟨0, 13, 2, 0, 1, 901298269080961374958687030624044767199185618868642610791903241832067766272⟩]
+
+private def measurements3 : List Measurement_B2 :=
+  [⟨3, 3, 0, 0, 1, 1355481906004204301293078800100309825087670226697963702859903178353143252999⟩,
+   ⟨3, 3, 2, 0, 1, 115366178388432470716924278771425720113099948152701098486851780879541354760191⟩]
+
+private def measurements4 : List Measurement_B2 :=
+  [⟨3, 7, 0, 0, 1, 115366178388432875745744170576233486408411957647771735712909095764155051934724⟩,
+   ⟨3, 7, 2, 0, 1, 1355481906003799272473186995292543529775660731627326476802588293739446078466⟩]
+
+private def measurements5 : List Measurement_B2 :=
+  [⟨3, 10, 1, 0, 1, 454183637344167405694558486765831280142320973997056972357152923528401979397⟩,
+   ⟨3, 10, 3, 0, 1, 447114631315464461083975728849435797220083202728942081522489026109210757117⟩]
+
+private def measurements6 : List Measurement_B2 :=
+  [⟨3, 14, 1, 0, 1, 447114631315464435970970913385171929614023841708243884240215855517049293824⟩,
+   ⟨3, 14, 3, 0, 1, 454183637344167430807563302230095147748380335017755169639426094120563442690⟩]
+
+private def measurements7 : List Measurement_B2 :=
+  [⟨4, 1, 0, 0, 1, 906593147136665238302444793954746145586448445249884766262615870470556748809⟩,
+   ⟨4, 1, 2, 0, 1, 904839674684180491018627616230471683207581109504039046693105506166012643335⟩]
+
+private def measurements8 : List Measurement_B2 :=
+  [⟨4, 5, 1, 0, 1, 904839728825436951825599061682378222765500671399945602029595375514011896327⟩,
+   ⟨4, 5, 3, 0, 1, 906593092995408777495473348502839606028528883353978210926126001122557495817⟩]
+
+private def measurements9 : List Measurement_B2 :=
+  [⟨4, 8, 0, 0, 1, 904839648139806721769415935497696589647910302023009200320651669246708680709⟩,
+   ⟨4, 8, 2, 0, 1, 906593173681039007551656474687521239146119252730914612635069707389860711435⟩]
+
+private def measurements10 : List Measurement_B2 :=
+  [⟨4, 12, 1, 0, 1, 906593119959469450851364239849759267344791531850548259477603685370203670027⟩,
+   ⟨4, 12, 3, 0, 1, 904839701861376278469708170335458561449238022903375553478117691266365722117⟩]
+
+private def measurements11 : List Measurement_B2 :=
+  [⟨7, 2, 1, 0, 1, 450649215226112530997229823275647703233601537459372462426647397084411464707⟩,
+   ⟨7, 2, 3, 0, 1, 452416331906401588842840158832693814173515786155377937616991965373633397765⟩]
+
+private def measurements12 : List Measurement_B2 :=
+  [⟨7, 6, 0, 0, 1, 450662940982212535641403065677063249129127289259220494867956404818659052547⟩,
+   ⟨7, 6, 2, 0, 1, 452402606150301584198666916431278268277990034355529905175682957639385809925⟩]
+
+private def measurements13 : List Measurement_B2 :=
+  [⟨7, 11, 0, 0, 1, 450662967526586298612746731099710798515038883473168293470957884264869725189⟩,
+   ⟨7, 11, 2, 0, 1, 452402579605927821227323251008630718892078440141582106572681478193175137283⟩]
+
+private def measurements14 : List Measurement_B2 :=
+  [⟨7, 15, 1, 0, 1, 450649188262051863821493957209199501531807816698166465676341876646969738245⟩,
+   ⟨7, 15, 3, 0, 1, 452416358870462256018576024899142015875309506916583934367297485811075124227⟩]
+
+private def measurements15 : List Measurement_B2 :=
+  [⟨8, 2, 0, 0, 1, 904839674684180484838472590950044483392593975376993571928647566813211002885⟩,
+   ⟨8, 2, 2, 0, 1, 906593147136665244482599819235173345401435579376930241027073809823358389259⟩]
+
+private def measurements16 : List Measurement_B2 :=
+  [⟨8, 6, 0, 0, 1, 906593147136665238302444793954746145246145309141544815093329350572116675591⟩,
+   ⟨8, 6, 2, 0, 1, 904839674684180491018627616230471683547884245612378997862392026064452716553⟩]
+
+private def measurements17 : List Measurement_B2 :=
+  [⟨8, 11, 1, 0, 1, 906593119959469450851364239849759267009785104252890034025538265226965879303⟩,
+   ⟨8, 11, 3, 0, 1, 904839701861376278469708170335458561784244450501033778930183111409603512841⟩]
+
+private def measurements18 : List Measurement_B2 :=
+  [⟨8, 15, 1, 0, 1, 904839701861376272191840155025331018631477731182663745140784301075248907787⟩,
+   ⟨8, 15, 3, 0, 1, 906593119959469457129232255159886810162551823571260067814937075561320484357⟩]
+
+private def measurements19 : List Measurement_B2 :=
+  [⟨11, 1, 1, 0, 1, 450649215016269078895033722953747376735357338077403402849086639199964760077⟩,
+   ⟨11, 1, 3, 0, 1, 452416332116245040945036259154594140671759985537346997194552723258080102395⟩]
+
+private def measurements20 : List Measurement_B2 :=
+  [⟨11, 5, 1, 0, 1, 452416358660618810194247939887369061006541096852587639477194681819044250629⟩,
+   ⟨11, 5, 3, 0, 1, 450649188471895309645822042220972456400576226762162760566444680639000611843⟩]
+
+private def measurements21 : List Measurement_B2 :=
+  [⟨11, 8, 1, 0, 1, 452416332116245034667168243844422164829628204042529806876186096263822052355⟩,
+   ⟨11, 8, 3, 0, 1, 450649215016269085172901738263919352577489119572220593167453266194222810117⟩]
+
+private def measurements22 : List Measurement_B2 :=
+  [⟨11, 12, 1, 0, 1, 450649188471895315923690057531099827349445743863458022134615053518903707655⟩,
+   ⟨11, 12, 3, 0, 1, 452416358660618803916379924577241690057671579751292377909024308939141154817⟩]
+
+private def measurements23 : List Measurement_B2 :=
+  [⟨12, 3, 0, 0, 1, 748414490126537883845821042140453477102832803646468⟩,
+   ⟨12, 3, 2, 0, 1, 1809665543347963476259535895277653262211427369192649265822910165825313966085⟩]
+
+private def measurements24 : List Measurement_B2 :=
+  [⟨12, 7, 1, 0, 4, 908367274688331622037504835100940406842989213670066832179452410224150252035⟩,
+   ⟨12, 7, 3, 1, 5, 901298268659631854222031807129478321810109366056531628370077242466177911302⟩]
+
+private def measurements25 : List Measurement_B2 :=
+  [⟨12, 10, 1, 0, 1, 908367274688334823945618623336763742497566410849589924632948602051331885574⟩,
+   ⟨12, 10, 3, 2, 3, 901298268659628652313918018893654986155532168877008535916581050638996277763⟩]
+
+private def measurements26 : List Measurement_B2 :=
+  [⟨12, 14, 0, 0, 1, 3227021119352114488114566818466720431233150705607723549853701⟩,
+   ⟨12, 14, 2, 0, 1, 1809665543347960249238417291577655274182492748293260173125681660934567758852⟩]
+
+private def measurements27 : List Measurement_B2 :=
+  [⟨15, 0, 0, 0, 1, 447114631315872691812076373462319074479976427996010780396195993750049586182⟩,
+   ⟨15, 0, 2, 0, 1, 454183637344170632715677834506520356463129594031328847296036569905304179712⟩]
+
+private def measurements28 : List Measurement_B2 :=
+  [⟨15, 4, 1, 0, 1, 1355481906003796070564978155487426547827782112906370278874604548873576778752⟩,
+   ⟨15, 4, 3, 0, 1, 115366178388432467489903159423685031036779134421191351337024488895003180205058⟩]
+
+private def measurements29 : List Measurement_B2 :=
+  [⟨15, 9, 0, 0, 1, 454183637344170632715772136188402704543089578090318164560122699602397300743⟩,
+   ⟨15, 9, 2, 0, 1, 447114631315872691811982071780436726400016443937021463132109864052956465151⟩]
+
+private def measurements30 : List Measurement_B2 :=
+  [⟨15, 13, 1, 0, 1, 115366178388432467489903159417838221611625970157652307067491952170904669390845⟩,
+   ⟨15, 13, 3, 0, 1, 1355481906003796070564978161334235972980946376445414548407141272972087592965⟩]
+
+private def measurements : List (List Measurement_B2) :=
+  [measurements0, measurements1, measurements2, measurements3, measurements4, measurements5, measurements6, measurements7, measurements8, measurements9, measurements10, measurements11, measurements12, measurements13, measurements14, measurements15, measurements16, measurements17, measurements18, measurements19, measurements20, measurements21, measurements22, measurements23, measurements24, measurements25, measurements26, measurements27, measurements28, measurements29, measurements30]
+
+private theorem increasing_chain {xs : List ℕ} (h : increasing xs = true) :
+    xs.IsChain (· < ·) := by
+  induction xs with
+  | nil => exact List.isChain_nil
+  | cons a rest ih =>
+    cases rest with
+    | nil => exact List.isChain_singleton _
+    | cons b tail =>
+      simp only [increasing, Bool.and_eq_true, decide_eq_true_eq] at h
+      exact List.IsChain.cons_cons h.1 (ih h.2)
+
+private theorem group_key {c : Measurement_B2} {rs : List RayRow} {g : List (ℕ × ℕ)}
+    (hg : g ∈ buckets c rs) {r : ℕ × ℕ} (hr : r ∈ g) :
+    r.1 = (g.headD (0, 0)).1 := by
+  have hchain := List.isChain_of_mem_splitBy hg
+  have hp : g.Pairwise (fun a b : ℕ × ℕ => a.1 = b.1) :=
+    List.isChain_iff_pairwise.mp (hchain.imp fun _ _ h => beq_iff_eq.mp h)
+  cases g with
+  | nil => simp at hr
+  | cons a rest =>
+    rcases List.mem_cons.mp hr with rfl | hr
+    · rfl
+    · exact ((List.pairwise_cons.mp hp).1 _ hr).symm
+
+private theorem bucket_mem {c : Measurement_B2} {rs : List RayRow} {r : ℕ × ℕ}
+    (hr : r ∈ keyedRows c rs) :
+    ∃ g ∈ buckets c rs, r ∈ g := by
+  apply List.mem_flatten.mp
+  simpa only [buckets, List.flatten_splitBy, mem_sortRows] using hr
+
+private theorem group_unique {gs : List (List (ℕ × ℕ))}
+    (hs : increasing (gs.map fun g => (g.headD (0, 0)).1) = true)
+    {a b : List (ℕ × ℕ)} (ha : a ∈ gs) (hb : b ∈ gs)
+    (he : (a.headD (0, 0)).1 = (b.headD (0, 0)).1) : a = b := by
+  obtain ⟨i, rfl⟩ := List.mem_iff_get.mp ha
+  obtain ⟨j, rfl⟩ := List.mem_iff_get.mp hb
+  have hp := List.isChain_iff_pairwise.mp (increasing_chain hs)
+  have hlt (i j : Fin gs.length) (h : i < j) :
+      ((gs.get i).headD (0, 0)).1 < ((gs.get j).headD (0, 0)).1 := by
+    have hi : i.val < (gs.map fun g => (g.headD (0, 0)).1).length := by simp
+    have hj : j.val < (gs.map fun g => (g.headD (0, 0)).1).length := by simp
+    simpa using (List.pairwise_iff_getElem.mp hp) _ _ hi hj h
+  rcases lt_trichotomy i j with h | rfl | h
+  · exact False.elim ((ne_of_lt (hlt i j h)) he)
+  · rfl
+  · exact False.elim ((ne_of_lt (hlt j i h)) he.symm)
+
+private theorem bucketMask_bit (allowed : ℕ) (g : List (ℕ × ℕ)) (i : ℕ)
+    (h : (bucketMask allowed g).testBit i = true) :
+    allowed.testBit i = true ∧ ∀ r ∈ g, r.2.testBit i = true := by
+  induction g generalizing allowed with
+  | nil => simpa [bucketMask] using h
+  | cons a rest ih =>
+    rcases ih (allowed &&& a.2) h with ⟨hhead, htail⟩
+    simp only [Nat.testBit_and, Bool.and_eq_true] at hhead
+    exact ⟨hhead.1, fun r hr => (List.mem_cons.mp hr).elim (fun e => e ▸ hhead.2) (htail r)⟩
+
+private theorem obstructionBits_sound (c : Measurement_B2) (i : ℕ)
+    (h : (obstructionBits c).testBit i = true) :
+    ∃ f : FormIndex, f.val = i ∧ rejects c f = true := by
+  let step (bits : ℕ) (f : FormIndex) :=
+    if rejects c f then bits ||| (1 <<< f.val) else bits
+  have hstep (bits : ℕ) (fs : List FormIndex) :
+      (fs.foldl step bits).testBit i = true →
+      bits.testBit i = true ∨ ∃ f ∈ fs, f.val = i ∧ rejects c f = true := by
+    induction fs generalizing bits with
+    | nil => intro h; exact Or.inl h
+    | cons f fs ih =>
+      intro h
+      rcases ih (step bits f) h with h | ⟨g, hg, hgi, hgr⟩
+      · by_cases hf : rejects c f = true
+        · simp only [step, hf, ite_true, Nat.testBit_or, Bool.or_eq_true] at h
+          rcases h with h | h
+          · exact Or.inl h
+          · have he : f.val = i := by
+              simpa [Nat.shiftLeft_eq, Nat.testBit_two_pow] using h
+            exact Or.inr ⟨f, List.mem_cons_self, he, hf⟩
+        · exact Or.inl (by simpa [step, hf] using h)
+      · exact Or.inr ⟨g, List.mem_cons_of_mem _ hg, hgi, hgr⟩
+  rcases hstep 0 (List.finRange 320) h with hzero | ⟨f, _, hfi, hfr⟩
+  · simp at hzero
+  · exact ⟨f, hfi, hfr⟩
+
+private theorem key_scale (a : F) (ha : a ≠ 0) (xs : List F) :
+    key (xs.map (a * ·)) = key xs := by
+  have hf : ((xs.map (a * ·)).find? (· != 0)) = (xs.find? (· != 0)).map (a * ·) := by
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      by_cases hx : x = 0 <;> simp [hx, ha, ih]
+  have hlead : ((xs.map (a * ·)).find? (· != 0)).getD 0 =
+      a * (xs.find? (· != 0)).getD 0 := by
+    rw [hf]
+    cases xs.find? (· != 0) <;> simp
+  simp only [key, hlead, List.map_map, Function.comp_def]
+  congr 1
+  apply List.map_congr_left
+  intro x _
+  congr 1
+  rw [_root_.mul_inv_rev]
+  calc
+    _ = a⁻¹ * a * (((xs.find? (· != 0)).getD 0)⁻¹ * x) := by ring
+    _ = _ := by rw [inv_mul_cancel₀ ha, one_mul]
+
+private def vectorAt (u : Ket F 3) : List F := List.ofFn fun x : Word 3 => u (point x)
+
+private def ketOfWord (code : ℕ) : Ket F 3 :=
+  fun x => phaseValue (digit 8 code (bitIndex x))
+
+private theorem ketOfWord_at (code : ℕ) (x : Word 3) :
+    ketOfWord code (point x) = rayCoord code x := by
+  have h : ∀ x : Word 3, bitIndex (point x) = x.val := by decide +kernel
+  simp only [ketOfWord, rayCoord, h]
+
+private theorem keyed_mem (c : Measurement_B2) (hcol : columnsAgree c = true) {r : RayRow} (hr : r ∈ rayTable) :
+    (key (vectorAt (quotient c (ketOfWord r.1))), r.2) ∈ keyedRows c rayTable := by
+  refine List.mem_map.mpr ⟨r, hr, ?_⟩
+  apply congrArg (fun k : ℕ => (k, r.2))
+  apply congrArg key
+  simp only [vectorAt, List.zip_map_right, List.ofFn_eq_map, List.map_map, Function.comp_def]
+  have hz (l : List (Word 3)) : l.zip l = l.map (fun x => (x,x)) := by
+    induction l with
+    | nil => rfl
+    | cons a l ih => simp [ih]
+  rw [hz, List.map_map]
+  apply List.map_congr_left
+  intro x _
+  simp only [Function.comp_def, quotient_apply c hcol, ketOfWord_at, Prod.map_apply, id_eq]
+
+private theorem key_zero : key (vectorAt (0 : Ket F 3)) = 0 := by decide +kernel
+
+private theorem quotientKey_smul (c : Measurement_B2) (u : Ket F 3) (a : F) (ha : a ≠ 0) :
+    key (vectorAt (quotient c (a • u))) = key (vectorAt (quotient c u)) := by
+  rw [map_smul]
+  have hv : vectorAt (a • quotient c u) = (vectorAt (quotient c u)).map (a * ·) := by
+    simp only [vectorAt, List.map_ofFn, Pi.smul_apply, smul_eq_mul, Function.comp_def]
+  rw [hv, key_scale _ ha]
+
+
+private def threeAtlasCheck (p : List (Fin 3)) : Bool :=
+  let atlasCodes := rayTable.map Prod.fst
+  (chartWords p).all fun r => atlasCodes.contains (normalizeWord r)
+
+private theorem threeAtlas_checked :
+    ((List.finRange 3).sublists.all threeAtlasCheck) = true := by
+  decide +kernel
+
+private theorem ray_has_row {u : Ket F 3} (hu : u ∈ quadraticRays 3) :
+    ∃ r ∈ rayTable, ∃ a : F, a ≠ 0 ∧ u = a • ketOfWord r.1 := by
+  obtain ⟨p, hp, code, hc, he⟩ := chart_mem (by decide : 3 ≤ 4) hu
+  have hs := List.all_eq_true.mp (List.all_eq_true.mp threeAtlas_checked p hp) code hc
+  obtain ⟨r, hr, hcode⟩ := List.mem_map.mp (List.contains_iff_mem.mp hs)
+  obtain ⟨a, ha, hvalue⟩ := normalizeWord_spec code (fun x => (he x).2)
+  refine ⟨r, hr, a, ha, ?_⟩
+  funext x
+  obtain ⟨x, rfl⟩ := point3_surj x
+  simp only [Pi.smul_apply, smul_eq_mul, ketOfWord_at, rayCoord, hcode, (he x).1, hvalue x]
+
+private theorem form_agreement : rayChunks.all (fun rs => rs.all formsAgree) = true := by
+  decide +kernel
+
+private theorem row_form (r : RayRow) (hr : r ∈ rayTable) (f : FormIndex)
+    (hf : r.2.testBit f.val = true) : linearForm f (ketOfWord r.1) = 0 := by
+  obtain ⟨rs, hrs, hr⟩ := List.mem_flatten.mp hr
+  have hgood := List.all_eq_true.mp (List.all_eq_true.mp form_agreement rs hrs) r hr
+  have h := List.all_eq_true.mp hgood f (List.mem_finRange _)
+  simp only [hf, Bool.not_true, Bool.false_or, beq_iff_eq] at h
+  simp [linearForm, ketOfWord_at, h, smul_eq_mul]
+
+private def checkMeasurement (c : Measurement_B2) : Bool :=
+  decide (c.phase.val % 2 = (dotProduct (point c.shift) (point c.mask)).val) &&
+    columnsAgree c && (delta c != 0) && testBuckets c rayTable (obstructionBits c)
+
+private theorem measurements0_checked : measurements0.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements1_checked : measurements1.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements2_checked : measurements2.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements3_checked : measurements3.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements4_checked : measurements4.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements5_checked : measurements5.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements6_checked : measurements6.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements7_checked : measurements7.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements8_checked : measurements8.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements9_checked : measurements9.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements10_checked : measurements10.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements11_checked : measurements11.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements12_checked : measurements12.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements13_checked : measurements13.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements14_checked : measurements14.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements15_checked : measurements15.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements16_checked : measurements16.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements17_checked : measurements17.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements18_checked : measurements18.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements19_checked : measurements19.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements20_checked : measurements20.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements21_checked : measurements21.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements22_checked : measurements22.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements23_checked : measurements23.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements24_checked : measurements24.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements25_checked : measurements25.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements26_checked : measurements26.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements27_checked : measurements27.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements28_checked : measurements28.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements29_checked : measurements29.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem measurements30_checked : measurements30.all checkMeasurement = true := by
+  decide +kernel
+
+private theorem all_cuts_valid : measurements.all (fun ms => ms.all checkMeasurement) = true := by
+  simp only [measurements, List.all_cons, List.all_nil, Bool.true_and,
+    measurements0_checked, measurements1_checked, measurements2_checked, measurements3_checked,
+    measurements4_checked, measurements5_checked, measurements6_checked, measurements7_checked,
+    measurements8_checked, measurements9_checked, measurements10_checked, measurements11_checked,
+    measurements12_checked, measurements13_checked, measurements14_checked, measurements15_checked,
+    measurements16_checked, measurements17_checked, measurements18_checked, measurements19_checked,
+    measurements20_checked, measurements21_checked, measurements22_checked, measurements23_checked,
+    measurements24_checked, measurements25_checked, measurements26_checked, measurements27_checked,
+    measurements28_checked, measurements29_checked, measurements30_checked]
+
+private theorem no_small_cover (c : Measurement_B2) (hc : c ∈ measurements.flatten) :
+    HermitianPauli c.cut.label ∧ ¬ Covered (quadraticRays 3) (columns c) 3 := by
+  obtain ⟨ms, hms, hc⟩ := List.mem_flatten.mp hc
+  have hvalid := List.all_eq_true.mp (List.all_eq_true.mp all_cuts_valid ms hms) c hc
+  simp only [checkMeasurement, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, testBuckets] at hvalid
+  have hcol := hvalid.1.1.2
+  refine ⟨hvalid.1.1.1, ?_⟩
+  have hd : columns c 0 (rows c 0) * columns c 1 (rows c 1) ≠
+      columns c 0 (rows c 1) * columns c 1 (rows c 0) := by
+    simpa [rows, smallColumn_spec c hcol, delta] using sub_ne_zero.mp hvalid.1.2
+  rcases hvalid.2 with ⟨horder, hgroups⟩
+  classical
+  rintro ⟨atoms, hcard, hpool, hspan⟩
+  let us : Fin atoms.card → Ket F 3 := fun j => (atoms.equivFin.symm j).val
+  have hrange : Set.range us = ↑atoms := by
+    ext u
+    constructor
+    · rintro ⟨j, rfl⟩
+      exact (atoms.equivFin.symm j).property
+    · intro hu
+      exact ⟨atoms.equivFin ⟨u, hu⟩, by simp [us]⟩
+  have hdim := O2M2.two_column_cover_quotient_rank_bound (columns c) (rows c) hd us
+    (fun b => hrange.symm ▸ hspan b)
+  change 2 ≤ atoms.card ∧ _ ∧
+    (atoms.card ≤ 3 → ∀ i j, MinorsZero (quotient c (us i)) (quotient c (us j))) at hdim
+  let first : Fin atoms.card := ⟨0, by have := hdim.1; omega⟩
+  choose ray hray factor hfactor hsuch using fun j =>
+    ray_has_row (hpool (atoms.equivFin.symm j).property)
+  let row (j : Fin atoms.card) : ℕ × ℕ :=
+    (key (vectorAt (quotient c (ketOfWord (ray j).1))), (ray j).2)
+  have hrow (j : Fin atoms.card) : ∃ g ∈ buckets c rayTable, row j ∈ g :=
+    bucket_mem (keyed_mem c hcol (hray j))
+  choose group hgroup hin using hrow
+  have hkey (j : Fin atoms.card) : key (vectorAt (quotient c (us j))) = (row j).1 := by
+    change _ = key (vectorAt (quotient c (ketOfWord (ray j).1)))
+    have hu : us j = factor j • ketOfWord (ray j).1 := hsuch j
+    rw [hu, quotientKey_smul c _ _ (hfactor j)]
+  have hnonzero (j : Fin atoms.card) : quotient c (us j) ≠ 0 := by
+    intro hzero
+    have he := hkey j
+    rw [hzero, key_zero, group_key (hgroup j) (hin j)] at he
+    exact (bne_iff_ne.mp (Bool.and_eq_true_iff.mp (List.all_eq_true.mp hgroups _ (hgroup j))).1)
+      he.symm
+  have hsame (j : Fin atoms.card) : group j = group first := by
+    obtain ⟨a, ha⟩ := (O2.zero_minors_iff_scalar_multiple _ _ (hnonzero first)).mp
+      (hdim.2.2 hcard j first)
+    have hane : a ≠ 0 := by
+      intro ha0
+      exact hnonzero j (by simpa [ha0] using ha)
+    have hvec : vectorAt (quotient c (us j)) =
+        (vectorAt (quotient c (us first))).map (a * ·) := by
+      rw [ha]
+      simp [vectorAt, List.map_ofFn, Pi.smul_apply, smul_eq_mul, Function.comp_def]
+    have hkeys : (row j).1 = (row first).1 := by
+      rw [← hkey j, ← hkey first, hvec, key_scale _ hane]
+    apply group_unique horder (hgroup j) (hgroup first)
+    rwa [← group_key (hgroup j) (hin j), ← group_key (hgroup first) (hin first)]
+  have hmask : bucketMask (obstructionBits c) (group first) ≠ 0 :=
+    bne_iff_ne.mp (Bool.and_eq_true_iff.mp
+      (List.all_eq_true.mp hgroups _ (hgroup first))).2
+  obtain ⟨i, hi⟩ : ∃ i : ℕ, (bucketMask (obstructionBits c) (group first)).testBit i = true := by
+    by_contra! h
+    apply hmask
+    apply Nat.eq_of_testBit_eq
+    intro i
+    specialize h i
+    cases hb : (bucketMask (obstructionBits c) (group first)).testBit i <;> simp_all
+  obtain ⟨ha, hall⟩ := bucketMask_bit _ _ _ hi
+  obtain ⟨f, rfl, hf⟩ := obstructionBits_sound c _ ha
+  have hs : Submodule.span F (↑atoms : Set (Ket F 3)) ≤ LinearMap.ker (linearForm f) := by
+    rw [← hrange]
+    apply Submodule.span_le.mpr
+    rintro _ ⟨j, rfl⟩
+    have hm : (row j).2.testBit f.val = true := hall _ (hsame j ▸ hin j)
+    show linearForm f (us j) = 0
+    have hu : us j = factor j • ketOfWord (ray j).1 := hsuch j
+    rw [hu, map_smul, row_form _ (hray j) _ hm, smul_zero]
+  obtain ⟨b, _, hb⟩ := List.any_eq_true.mp hf
+  have hz : linearForm f (columns c b) = 0 := hs (hspan b)
+  apply bne_iff_ne.mp hb
+  simpa only [linearForm, LinearMap.sub_apply, LinearMap.smul_apply, LinearMap.proj_apply,
+    smallColumn_spec c hcol, smul_eq_mul, sub_eq_zero] using hz
+
+
+private abbrev Label := Bits 4 × Bits 4
+private abbrev LabelWord := Fin 256
+
+private def label (w : LabelWord) : Label :=
+  (O2M2.point (w.val % 16), O2M2.point (w.val / 16))
+
+private def labelAdd (x y : LabelWord) : LabelWord :=
+  ⟨(x.val ^^^ y.val) % 256, Nat.mod_lt _ (by decide)⟩
+
+private theorem label_measurement (c : Measurement_B2) :
+    label ⟨c.shift.val + 16 * c.mask.val, by
+      have := c.shift.isLt; have := c.mask.isLt; omega⟩ = c.cut.label.1 := by
+  have hx : c.shift.val < 16 := c.shift.isLt
+  simp [label, point, Measurement_B2.cut, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hx,
+    Nat.add_mul_div_left, Nat.div_eq_of_lt hx]
+
+-- The chosen unsigned labels together with zero form a five-dimensional binary space.
+private def labelSpace : Finset LabelWord :=
+  [0, 15, 20, 27, 39, 40, 51, 60, 64, 79, 84, 91, 103, 104, 115, 124, 132, 139, 144, 159, 163, 172, 183, 184, 196, 203, 208, 223, 227, 236, 247, 248].toFinset
+
+private theorem labelSpace_card : labelSpace.card = 32 := by decide +kernel
+
+private theorem labelSpace_closed : ∀ x y : LabelWord, x ∈ labelSpace → y ∈ labelSpace →
+    labelAdd x y ∈ labelSpace ∧ label (labelAdd x y) = label x + label y := by
+  decide +kernel
+
+private theorem label_injective : Function.Injective label := by
+  have hword : ∀ w : Word 4, bitIndex (point w) = w.val := by decide +kernel
+  have hdecode (w : LabelWord) : bitIndex (label w).1 + 16 * bitIndex (label w).2 = w.val := by
+    have hs : w.val % 16 < 16 := Nat.mod_lt _ (by decide)
+    have hm : w.val / 16 < 16 := by have := w.isLt; omega
+    change bitIndex (point ⟨w.val % 16, hs⟩) + 16 * bitIndex (point ⟨w.val / 16, hm⟩) = _
+    rw [hword, hword]
+    change w.val % 16 + 16 * (w.val / 16) = _
+    omega
+  intro x y h
+  apply Fin.ext
+  rw [← hdecode x, ← hdecode y, h]
+
+private theorem label_zero : label 0 = 0 := by decide +kernel
+
+private def measurementCode (c : Measurement_B2) : ℕ :=
+  (c.shift.val + 16 * c.mask.val) + 256 * c.phase.val
+
+private def measurementMask : ℕ :=
+  measurements.flatten.foldl (fun mask c => mask ||| (1 <<< measurementCode c)) 0
+
+private theorem measurementMask_sound (i : ℕ) (h : measurementMask.testBit i = true) :
+    ∃ c ∈ measurements.flatten, measurementCode c = i := by
+  have aux (ms : List Measurement_B2) (bits : ℕ) :
+      (ms.foldl (fun mask c => mask ||| (1 <<< measurementCode c)) bits).testBit i = true →
+      bits.testBit i = true ∨ ∃ c ∈ ms, measurementCode c = i := by
+    induction ms generalizing bits with
+    | nil => exact Or.inl
+    | cons c rest ih =>
+      intro h
+      rcases ih _ h with h | ⟨m, hm, he⟩
+      · simp only [Nat.testBit_or, Bool.or_eq_true] at h
+        rcases h with h | h
+        · exact Or.inl h
+        · have he : measurementCode c = i := by
+            simpa [Nat.shiftLeft_eq, Nat.testBit_two_pow] using h
+          exact Or.inr ⟨c, List.mem_cons_self, he⟩
+      · exact Or.inr ⟨m, List.mem_cons_of_mem _ hm, he⟩
+  rcases aux measurements.flatten 0 h with h | h
+  · simp at h
+  · exact h
+
+private theorem labels_checked : ∀ (w : LabelWord) (phase : ZMod 4),
+    w ∈ labelSpace → w ≠ 0 →
+    phase.val % 2 = (dotProduct (label w).1 (label w).2).val →
+    measurementMask.testBit (w.val + 256 * phase.val) = true := by
+  decide +kernel
+
+private theorem phase_of_fix (p : Label) (phase : ZMod 4) (v : Ket ℂ 4)
+    (hn : v ≠ 0) (hf : O2.pauli p.1 p.2 phase v = v) :
+    phase.val % 2 = (dotProduct p.1 p.2).val := by
+  change O2M2.pauliLinear Complex.I p phase v = v at hf
+  have hs := DFunLike.congr_fun (O2M2.pauli_square_and_commutator p p phase phase).1 v
+  simp only [LinearMap.comp_apply, LinearMap.smul_apply, LinearMap.id_apply, hf] at hs
+  by_contra h
+  have ha := phase.val_lt
+  have hb := (dotProduct p.1 p.2).val_lt
+  have hsum : phase.val + (dotProduct p.1 p.2).val = 1 ∨
+      phase.val + (dotProduct p.1 p.2).val = 3 := by omega
+  have hsign : (-1 : ℂ) ^ (phase.val + (dotProduct p.1 p.2).val) = -1 := by
+    rcases hsum with hsum | hsum <;> rw [hsum] <;> norm_num
+  rw [hsign, neg_one_smul] at hs
+  apply hn
+  funext x
+  exact CharZero.eq_neg_self_iff.mp (congrFun hs x)
+
+private theorem lift_stabilizers (u : Ket F 4) (hu : u ∈ quadraticRays 4) :
+    ∃ L : Submodule (ZMod 2) Label, Module.finrank (ZMod 2) L = 4 ∧
+      ∀ p ∈ L, ∃ phase : ZMod 4, HermitianPauli (p, phase) ∧
+        O2M2.pauliLinear 256 p phase u = u := by
+  obtain ⟨d, pivot, base, dirs, phase, quad, hd, hp, hb, hv, rfl⟩ := hu
+  let v := quadraticKet Complex.I pivot base dirs phase quad
+  obtain ⟨hne, L, hdim, hfix⟩ := O2.quadratic_normal_form_is_stab v
+    ⟨d, pivot, base, dirs, phase, quad, hd, hp, hb, hv, rfl⟩
+  obtain ⟨ρ, hρ⟩ := O2.fermat_prime_gaussian_reduction.2
+  have hρi : ρ ⟨0, 1⟩ = (256 : F) := hρ
+  let g := quadraticKet (⟨0, 1⟩ : GaussianInt) pivot base dirs phase quad
+  have hv' (x : Bits 4) : GaussianInt.toComplex (g x) = v x := by
+    have hi : GaussianInt.toComplex ⟨0, 1⟩ = Complex.I := by
+      simp [GaussianInt.toComplex_def']
+    simp only [g, v, quadraticKet]
+    split_ifs <;> simp [hi]
+  have hu' (x : Bits 4) : ρ (g x) = quadraticKet (256 : F) pivot base dirs phase quad x := by
+    simp only [g, quadraticKet]
+    split_ifs <;> simp [hρi]
+  refine ⟨L, hdim, fun p hpm => ?_⟩
+  obtain ⟨a, ha⟩ := hfix p hpm
+  refine ⟨a, phase_of_fix p a v hne ha, ?_⟩
+  funext x
+  have hc := congrFun ha x
+  change Complex.I ^ a.val * (-1 : ℂ) ^ (dotProduct p.2 x).val * v (x + p.1) = v x at hc
+  have hi : GaussianInt.toComplex ⟨0, 1⟩ = Complex.I := by
+    simp [GaussianInt.toComplex_def']
+  have he : (⟨0, 1⟩ : GaussianInt) ^ a.val *
+      (-1 : GaussianInt) ^ (dotProduct p.2 x).val * g (x + p.1) = g x := by
+    apply GaussianInt.toComplex_injective
+    simpa only [map_mul, map_pow, map_neg, map_one, hi, hv'] using hc
+  change (256 : F) ^ a.val * (-1 : F) ^ (dotProduct p.2 x).val *
+    quadraticKet (256 : F) pivot base dirs phase quad (x + p.1) =
+      quadraticKet (256 : F) pivot base dirs phase quad x
+  simpa only [map_mul, map_pow, map_neg, map_one, hρi, hu'] using congrArg ρ he
+
+private def cuts : Finset (Cut 3) :=
+  measurements.flatten.toFinset.image Measurement_B2.cut
+
+private theorem no_surviving_ray (u : Ket F 4) (hu : u ∈ quadraticRays 4)
+    (hneq : ∀ cut ∈ cuts, O2M2.pauliLinear 256 cut.label.1 cut.label.2 u ≠ u) : False := by
+  classical
+  obtain ⟨L, hdim, hfix⟩ := lift_stabilizers u hu
+  letI : Fintype L := Fintype.ofFinite L
+  have hcard : Fintype.card L = 16 := by
+    rw [Module.card_eq_pow_finrank (K := ZMod 2), hdim, ZMod.card]
+    rfl
+  have hmiss (w : LabelWord) (hspace : w ∈ labelSpace) (hmem : label w ∈ L) : w = 0 := by
+    by_contra hn
+    obtain ⟨a, ha, hf⟩ := hfix _ hmem
+    obtain ⟨c, hc, he⟩ := measurementMask_sound _ (labels_checked w a hspace hn ha)
+    have hs : c.shift.val + 16 * c.mask.val < 256 := by
+      have := c.shift.isLt; have := c.mask.isLt; omega
+    have henc : c.shift.val + 16 * c.mask.val = w.val := by
+      unfold measurementCode at he
+      have := w.isLt
+      omega
+    have hangle : c.cut.label.2 = a := by
+      change c.phase = a
+      apply ZMod.val_injective 4
+      unfold measurementCode at he
+      omega
+    have hp : c.cut.label.1 = label w := by
+      rw [← label_measurement]
+      exact congrArg label (Fin.ext henc)
+    have hc' : c.cut ∈ cuts :=
+      Finset.mem_image.mpr ⟨c, List.mem_toFinset.mpr hc, rfl⟩
+    exact hneq _ hc' (by rwa [hp, hangle])
+  let addLabels (p : ↥labelSpace × L) : Label := label p.1.val + p.2.val
+  have hbinary (p : Label) : p + p = 0 := by
+    apply Prod.ext <;> funext i <;> exact CharTwo.add_self_eq_zero _
+  have hinj : Function.Injective addLabels := by
+    rintro ⟨x, p⟩ ⟨y, q⟩ h
+    change label x.val + p.val = label y.val + q.val at h
+    obtain ⟨hspace, hadd⟩ := labelSpace_closed x.val y.val x.property y.property
+    have hsum : label x.val + label y.val = p.val + q.val := by
+      calc
+        _ = label x.val + label y.val + (p.val + p.val) := by rw [hbinary, add_zero]
+        _ = (label x.val + p.val) + label y.val + p.val := by abel
+        _ = (label y.val + q.val) + label y.val + p.val := by rw [h]
+        _ = p.val + q.val + (label y.val + label y.val) := by abel
+        _ = p.val + q.val := by rw [hbinary, add_zero]
+    have hmem : label (labelAdd x.val y.val) ∈ L := by
+      rw [hadd, hsum]
+      exact L.add_mem p.property q.property
+    have hz := hmiss _ hspace hmem
+    have hxy : x = y := by
+      apply Subtype.ext
+      apply label_injective
+      calc
+        label x.val = (label x.val + label y.val) + label y.val := by
+          rw [add_assoc, hbinary, add_zero]
+        _ = label y.val := by rw [← hadd, hz, label_zero, zero_add]
+    subst y
+    exact Prod.ext rfl (Subtype.ext (add_left_cancel h))
+  have hb := Fintype.card_le_of_injective addLabels hinj
+  rw [Fintype.card_prod, Fintype.card_coe, labelSpace_card, hcard] at hb
+  have hambient : Fintype.card Label = 256 := by
+    simp [Label, Bits, Fintype.card_prod, ZMod.card]
+  rw [hambient] at hb
+  omega
+
+end O2M3
+
+open O2M3
+
+theorem O2M3.branch_2_certificate  :
+    let cols := branchColumns (256 : F) (2 : Fin 9)
+∃ cuts : Finset (Cut 3),
+  (∀ cut ∈ cuts, HermitianPauli cut.label ∧
+    ¬ Covered (quadraticRays 3) (negativeBranch 256 cut ∘ cols) 3) ∧
+  ¬ Covered {u ∈ quadraticRays 4 | ∀ cut ∈ cuts,
+    O2M2.pauliLinear 256 cut.label.1 cut.label.2 u ≠ u} cols 4 := by
+  refine ⟨cuts, ?_, ?_⟩
+  · intro cut hcut
+    obtain ⟨c, hc, rfl⟩ := Finset.mem_image.mp hcut
+    exact no_small_cover c (List.mem_toFinset.mp hc)
+  · rintro ⟨atoms, _, hp, hspan⟩
+    have he : atoms = ∅ := by
+      apply Finset.eq_empty_iff_forall_notMem.mpr
+      intro u hu
+      exact no_surviving_ray u (hp hu).1 (hp hu).2
+    have hzero : cols4 0 ∈ Submodule.span F (↑atoms : Set (Ket F 4)) := hspan 0
+    rw [he] at hzero
+    have hz : cols4 0 = 0 := by simpa using hzero
+    have hcoord := columns4_at 0 0
+    rw [hz] at hcoord
+    exact (by decide : (0 : F) ≠ tableColumns4 0 0) hcoord
